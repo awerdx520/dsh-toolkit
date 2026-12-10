@@ -147,240 +147,6 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------
-    // Surface 1: the active-sessions dock (shell.overlay).
-    // -----------------------------------------------------------------
-    const DOCK_STYLE = {
-      position: 'fixed',
-      right: 16,
-      bottom: 96,
-      zIndex: 1200,
-      display: 'flex',
-      flexDirection: 'column',
-      alignItems: 'flex-end',
-      gap: 8,
-      fontFamily: T.font,
-    }
-
-    const BUTTON_STYLE = {
-      position: 'relative',
-      display: 'inline-flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 40,
-      height: 40,
-      padding: 0,
-      border: `1px solid ${T.border}`,
-      borderRadius: '50%',
-      background: T.surface,
-      color: T.text,
-      boxShadow: T.elevation,
-      cursor: 'pointer',
-    }
-
-    const PANEL_STYLE = {
-      width: 340,
-      maxHeight: '60vh',
-      display: 'flex',
-      flexDirection: 'column',
-      overflow: 'hidden',
-      border: `1px solid ${T.border}`,
-      borderRadius: 14,
-      background: T.surface,
-      color: T.text,
-      boxShadow: T.elevation,
-      backdropFilter: T.blur,
-    }
-
-    function ActiveSessionsDock({ useSessions, useSessionStatus, openSession, t }) {
-      const tr = typeof t === 'function' ? t : (key) => key
-      const [open, setOpen] = useState(false)
-      const rootRef = useRef(null)
-      const ids = useSessions((state) => state.ids) ?? EMPTY_IDS
-      const byId = useSessions((state) => state.byId) ?? EMPTY_MAP
-      const status = useSessionStatus ? useSessionStatus((state) => state) ?? EMPTY_STATUS : EMPTY_STATUS
-
-      const { unread, running } = useMemo(() => {
-        const nextUnread = []
-        const nextRunning = []
-        for (const id of ids) {
-          const sessionStatus = status.get(id)
-          const summary = byId[id]
-          if (!sessionStatus || !summary || summary.blank) continue
-          const item = {
-            id,
-            title: summary.displayTitle || summary.title || id,
-            where: basename(summary.cwd),
-          }
-          if (sessionStatus.completionUnread) nextUnread.push(item)
-          else if (sessionStatus.running) nextRunning.push(item)
-        }
-        return { unread: nextUnread, running: nextRunning }
-      }, [ids, byId, status])
-
-      useEffect(() => {
-        if (!open) return undefined
-        const onPointerDown = (event) => {
-          const root = rootRef.current
-          if (root && !root.contains(event.target)) setOpen(false)
-        }
-        const onKeyDown = (event) => {
-          if (event.key === 'Escape') setOpen(false)
-        }
-        document.addEventListener('pointerdown', onPointerDown, true)
-        document.addEventListener('keydown', onKeyDown)
-        return () => {
-          document.removeEventListener('pointerdown', onPointerDown, true)
-          document.removeEventListener('keydown', onKeyDown)
-        }
-      }, [open])
-
-      const total = unread.length + running.length
-      const openSessionById = useCallback(
-        (id) => {
-          setOpen(false)
-          openSession?.(id)
-        },
-        [openSession],
-      )
-
-      return h(
-        'div',
-        { ref: rootRef, style: DOCK_STYLE },
-        open &&
-          h(
-            'div',
-            { style: PANEL_STYLE, role: 'dialog', 'aria-label': tr('dock.title') },
-            h(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  padding: '10px 12px',
-                  borderBottom: `1px solid ${T.border}`,
-                },
-              },
-              h('span', { style: { fontSize: FONT_SMALL, fontWeight: 600 } }, tr('dock.title')),
-              h(
-                'span',
-                { style: { display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 } },
-                running.length > 0 &&
-                  h(
-                    'span',
-                    {
-                      title: tr('dock.group.running'),
-                      style: {
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: 11,
-                        color: T.secondary,
-                        fontFamily: T.fontCode,
-                        whiteSpace: 'nowrap',
-                      },
-                    },
-                    h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: T.success } }),
-                    `${tr('dock.group.running')} ${running.length}`,
-                  ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => setOpen(false),
-                    'aria-label': tr('dock.close'),
-                    style: {
-                      border: 'none',
-                      background: 'transparent',
-                      color: T.secondary,
-                      cursor: 'pointer',
-                      fontSize: 16,
-                      lineHeight: 1,
-                      padding: 2,
-                    },
-                  },
-                  '\u00d7',
-                ),
-              ),
-            ),
-            h(
-              'div',
-              { style: { overflowY: 'auto', padding: '6px 6px 10px' } },
-              total === 0 && h('div', { style: { padding: '18px 8px', fontSize: FONT_SMALL, color: T.tertiary } }, tr('dock.empty')),
-              unread.length > 0 &&
-                h(
-                  'div',
-                  { style: { marginBottom: 4 } },
-                  h(SectionTitle, { color: T.warn, text: `${tr('dock.group.unread')} ${unread.length}` }),
-                  unread.map((item) => h(SessionRow, { key: item.id, item, dot: T.warn, onOpen: openSessionById, tr })),
-                ),
-              unread.length > 0 &&
-                running.length > 0 &&
-                h('div', { style: { height: 1, background: T.border, margin: '4px 8px 2px' } }),
-              running.map((item) => h(SessionRow, { key: item.id, item, dot: T.success, onOpen: openSessionById, tr })),
-            ),
-          ),
-        h(
-          'button',
-          {
-            type: 'button',
-            onClick: () => setOpen((value) => !value),
-            title: tr('dock.label'),
-            'aria-label': tr('dock.label'),
-            style: BUTTON_STYLE,
-          },
-          h(
-            'svg',
-            { width: 18, height: 18, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
-            h('path', {
-              d: 'M2.5 3.5h11v6.6h-6.1L5 12.4V10.1H2.5z',
-              stroke: 'currentColor',
-              strokeWidth: 1.2,
-              strokeLinejoin: 'round',
-            }),
-            h('path', { d: 'M5 6.1h6M5 8.2h4', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round' }),
-          ),
-          unread.length > 0 &&
-            h(
-              'span',
-              {
-                style: {
-                  position: 'absolute',
-                  top: -3,
-                  right: -3,
-                  minWidth: 16,
-                  height: 16,
-                  padding: '0 4px',
-                  borderRadius: 8,
-                  background: T.warn,
-                  color: T.warnLabel,
-                  fontSize: 10,
-                  fontWeight: 700,
-                  lineHeight: '16px',
-                  textAlign: 'center',
-                  fontFamily: T.fontCode,
-                },
-              },
-              String(unread.length),
-            ),
-          running.length > 0 &&
-            h('span', {
-              style: {
-                position: 'absolute',
-                bottom: -2,
-                left: -2,
-                width: 9,
-                height: 9,
-                borderRadius: '50%',
-                background: T.success,
-                border: `2px solid ${T.surface}`,
-              },
-            }),
-        ),
-      )
-    }
-
     function SectionTitle({ color, text }) {
       return h(
         'div',
@@ -2675,6 +2441,7 @@ window.__ModuleLoader__.load({
         'view.open': '打开后台命令监控',
         'view.close': '关闭',
         'view.dragHint': '按住可拖动位置',
+        'dock.badge': '需关注 {count}',
         'view.empty.session.title': '本会话没有需要关注的后台命令',
         'view.empty.session.hint': '只列运行超过 1 分钟或命中高风险模式的作业；完整轨迹见「轨迹」标签页。',
         'view.empty.global.title': '所有会话都没有需要关注的后台命令',
@@ -2719,6 +2486,7 @@ window.__ModuleLoader__.load({
         'view.open': 'Open the background job monitor',
         'view.close': 'Close',
         'view.dragHint': 'hold to move',
+        'dock.badge': 'Needs review {count}',
         'view.empty.session.title': 'No background job in this session needs attention',
         'view.empty.session.hint': 'Only jobs running past 1 minute or matching a risk pattern are listed; the full trail stays in the Trajectory tab.',
         'view.empty.global.title': 'No background job in any session needs attention',
@@ -3459,25 +3227,18 @@ window.__ModuleLoader__.load({
         )
       }
 
+      // Plugin
       // ---------------------------------------------------------------------
-      // Surface 2: the floating global entry (every session)
-      // ---------------------------------------------------------------------
-
       /**
-       * `shell.overlay` body: a floating button with a live count plus the
-       * aggregated panel across all sessions.
-       *
-       * Every listed session's roster is mirrored while this component lives, so
-       * the aggregate and its count are complete without opening any session.
-       * @param props - the jobs and sessions hooks, the roster watcher, and the translator.
-       * @returns the floating entry.
+       * Model behind the merged dock: every watched session's roster, the live
+       * rows and the ones needing attention. It owns the roster subscriptions so
+       * the dock shell stays a plain view.
+       * @param props - the jobs and sessions hooks, the roster watcher, and whether
+       * the panel is visible (the clock only has to run then).
+       * @returns the live rows, the attention rows, their session groups, the
+       * session index and the current clock.
        */
-      function FloatingMonitor({ useJobs, useSessions, watchRows, t }) {
-        const [open, setOpen] = useState(false)
-        const [offset, setOffset] = useState(readFloatingOffset)
-        const [dragging, setDragging] = useState(false)
-        const rootRef = useRef(null)
-        const dragRef = useRef(null)
+      function useJobsModel({ useJobs, useSessions, watchRows, active }) {
         const ids = useSessions((state) => state.ids) ?? NO_IDS
         const byId = useSessions((state) => state.byId) ?? NO_MAP
         const rows = useJobs((state) => state.rows) ?? NO_MAP
@@ -3492,196 +3253,343 @@ window.__ModuleLoader__.load({
         }, [watchKey, watchRows])
 
         const items = useMemo(() => collectLive(rows, watchedIds), [rows, watchedIds])
-        const now = useTicker(open && items.length > 0)
+        const now = useTicker(Boolean(active) && items.length > 0)
         const attention = useMemo(
           () => items.filter(({ job }) => needsAttention(job, now)).sort(compareAttention),
           [items, now],
         )
         const groups = useMemo(() => groupBySession(attention), [attention])
+        return { items, attention, groups, byId, now }
+      }
 
-        // Closing on an outside press keeps the overlay out of the way; the
-        // button itself is inside the root, so its own press never re-closes.
-        useEffect(() => {
-          if (!open) return undefined
-          const onPointerDown = (event) => {
-            const root = rootRef.current
-            if (root === null || !root.contains(event.target)) setOpen(false)
-          }
-          const onKeyDown = (event) => {
-            if (event.key === 'Escape' && !event.defaultPrevented) setOpen(false)
-          }
-          document.addEventListener('pointerdown', onPointerDown, true)
-          document.addEventListener('keydown', onKeyDown)
-          return () => {
-            document.removeEventListener('pointerdown', onPointerDown, true)
-            document.removeEventListener('keydown', onKeyDown)
-          }
-        }, [open])
-
-        // Keep a resized window from stranding the entry outside the viewport.
-        useEffect(() => {
-          const onResize = () => { setOffset((value) => clampFloatingOffset(value)) }
-          window.addEventListener('resize', onResize)
-          return () => { window.removeEventListener('resize', onResize) }
-        }, [])
-
-        // The panel opens above the button; close to the top edge it would be cut
-        // off, so slide the whole entry back down until the panel fits.
-        useEffect(() => {
-          if (!open) return undefined
-          const root = rootRef.current
-          if (root === null) return undefined
-          const rect = root.getBoundingClientRect()
-          if (rect.top >= EDGE_GAP) return undefined
-          setOffset((value) => {
-            const next = clampFloatingOffset({ dx: value.dx, dy: value.dy + (EDGE_GAP - rect.top) })
-            return next.dx === value.dx && next.dy === value.dy ? value : next
-          })
-          return undefined
-        }, [open, offset])
-
-        // Dragging: the press may turn into a drag at any moment, so the pointer
-        // is captured on the button and only a press that never travels counts
-        // as a click on pointerup.
-        const onFabPointerDown = (event) => {
-          if (event.button !== 0) return
-          event.currentTarget.setPointerCapture(event.pointerId)
-          dragRef.current = {
-            pointerId: event.pointerId,
-            startX: event.clientX,
-            startY: event.clientY,
-            baseDx: offset.dx,
-            baseDy: offset.dy,
-            moved: false,
-          }
-          setDragging(true)
+      /**
+       * The jobs half of the dock panel: attention rows grouped by session, or
+       * the settled empty state.
+       * @param props - the model slices, the session index and the translator.
+       * @returns the list body.
+       */
+      function JobsList({ items, attention, groups, byId, now, t }) {
+        if (attention.length === 0) {
+          return h(React.Fragment, null,
+            h('div', { style: S.context }, t('view.running', { count: items.length })),
+            h(EmptyState, { title: t('view.empty.global.title'), hint: t('view.empty.global.hint') }),
+          )
         }
-
-        const onFabPointerMove = (event) => {
-          const drag = dragRef.current
-          if (drag === null || drag.pointerId !== event.pointerId) return
-          const moved = {
-            dx: drag.baseDx + (event.clientX - drag.startX),
-            dy: drag.baseDy + (event.clientY - drag.startY),
-          }
-          if (!drag.moved) {
-            if (Math.hypot(moved.dx - drag.baseDx, moved.dy - drag.baseDy) < DRAG_THRESHOLD) return
-            drag.moved = true
-          }
-          event.preventDefault()
-          setOffset(clampFloatingOffset(moved))
-        }
-
-        const onFabPointerUp = (event) => {
-          const drag = dragRef.current
-          if (drag === null || drag.pointerId !== event.pointerId) return
-          dragRef.current = null
-          setDragging(false)
-          if (drag.moved) {
-            const settled = clampFloatingOffset({
-              dx: drag.baseDx + (event.clientX - drag.startX),
-              dy: drag.baseDy + (event.clientY - drag.startY),
-            })
-            setOffset(settled)
-            storeFloatingOffset(settled)
-            return
-          }
-          // A press that never travelled is the click opening the panel; the
-          // synthesized click event is reserved for keyboard activation.
-          setOpen((value) => !value)
-        }
-
-        const onFabClick = (event) => {
-          // Pointer presses toggle on pointerup so a drag never opens the panel;
-          // keyboard activation still arrives as a click with no press count.
-          if (event.detail !== 0) return
-          setOpen((value) => !value)
-        }
-
-        const countText = t('view.count', { count: attention.length })
-        const panel = open
-          ? h('section', {
-            style: S.panel,
-            role: 'region',
-            'aria-label': t('view.title'),
-          },
-          h('header', { style: S.panelHeader },
-            h('div', { style: S.panelTitleBox },
-              h('div', { style: S.panelTitle }, t('view.title')),
-              h('div', { style: S.panelSub }, t('view.subtitle.global')),
+        return h(React.Fragment, null,
+          h('div', { style: S.context }, t('view.running', { count: items.length })),
+          groups.map((group) => h('div', { key: group.sessionId, style: S.group },
+            h('div', { style: S.groupHeader },
+              h('span', { style: S.groupTitle, title: group.sessionId },
+                sessionLabel(group.sessionId, byId, t)),
+              h('span', { style: S.groupCount }, String(group.items.length)),
             ),
-            h('span', { style: S.count }, countText),
-            h('button', {
-              type: 'button',
-              style: S.iconButton,
-              onClick: () => { setOpen(false) },
-              'aria-label': t('view.close'),
-              title: t('view.close'),
-            }, '\u00d7'),
-          ),
-          h('div', { style: S.panelBody },
-            attention.length === 0
-              ? h(React.Fragment, null,
-                h('div', { style: S.context }, t('view.running', { count: items.length })),
-                h(EmptyState, {
-                  title: t('view.empty.global.title'),
-                  hint: t('view.empty.global.hint'),
-                }),
-              )
-              : h(React.Fragment, null,
-                h('div', { style: S.context }, t('view.running', { count: items.length })),
-                groups.map((group) => h('div', { key: group.sessionId, style: S.group },
-                  h('div', { style: S.groupHeader },
-                    h('span', { style: S.groupTitle, title: group.sessionId },
-                      sessionLabel(group.sessionId, byId, t)),
-                    h('span', { style: S.groupCount }, String(group.items.length)),
-                  ),
-                  h('ul', { style: S.list },
-                    group.items.map(({ job }) => h(JobRow, { key: String(job.id), job, now, t }))),
-                )),
-              ),
-          ),
-          h('footer', { style: S.panelFooter }, t('view.readonly')),
-        )
-          : null
-
-        // The remembered offset is a translation of the resting corner, so the
-        // layout (panel above the button) never changes while dragging.
-        const rootStyle = offset.dx === 0 && offset.dy === 0
-          ? S.floatRoot
-          : Object.assign({}, S.floatRoot, { transform: `translate(${offset.dx}px, ${offset.dy}px)` })
-
-        return h('div', { ref: rootRef, style: rootStyle },
-          panel,
-          h('button', {
-            type: 'button',
-            style: dragging ? Object.assign({}, S.fab, { cursor: 'grabbing' }) : S.fab,
-            onClick: onFabClick,
-            onPointerDown: onFabPointerDown,
-            onPointerMove: onFabPointerMove,
-            onPointerUp: onFabPointerUp,
-            onPointerCancel: onFabPointerUp,
-            'aria-expanded': open,
-            'aria-haspopup': 'dialog',
-            'aria-label': t('view.open'),
-            title: attention.length === 0
-              ? `${t('view.title')} · ${t('view.dragHint')}`
-              : `${t('view.title')} · ${countText} · ${t('view.dragHint')}`,
-            'data-empty': attention.length === 0 ? 'true' : 'false',
-          },
-          h(Glyph, { size: 20 }),
-          attention.length === 0
-            ? null
-            : h('span', { style: S.fabBadge }, attention.length > 99 ? '99+' : String(attention.length)),
-          ),
+            h('ul', { style: S.list },
+              group.items.map(({ job }) => h(JobRow, { key: String(job.id), job, now, t }))),
+          )),
         )
       }
 
-      // ---------------------------------------------------------------------
-      // Plugin
-      // ---------------------------------------------------------------------
-      return { NS, ZH, EN, SessionJobsView, FloatingMonitor }
+      return { NS, ZH, EN, SessionJobsView, JobsList, useJobsModel, Style: S }
     })()
+
+    // -----------------------------------------------------------------
+    // Surface 7: the merged dock — active sessions + background jobs.
+    // One floating entry, one panel, two collapsible sections. The panel stays
+    // open until its own toggle (or Escape) closes it, so a stray click on the
+    // page never dismisses it.
+    // -----------------------------------------------------------------
+    const DOCK_ROOT_STYLE = {
+      position: 'fixed',
+      right: 16,
+      bottom: 96,
+      zIndex: 1200,
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'flex-end',
+      gap: 8,
+      fontFamily: T.font,
+    }
+
+    const DOCK_FAB_STYLE = Object.assign({}, JobsMonitor.Style.fab, { cursor: 'pointer' })
+
+    const DOCK_FAB_BADGE = {
+      position: 'absolute',
+      top: -5,
+      right: -5,
+      minWidth: 18,
+      height: 18,
+      padding: '0 4px',
+      boxSizing: 'border-box',
+      display: 'grid',
+      placeItems: 'center',
+      borderRadius: 999,
+      background: T.warn,
+      color: T.warnLabel,
+      border: `2px solid ${T.base}`,
+      fontSize: 11,
+      fontWeight: 600,
+      fontVariantNumeric: 'tabular-nums',
+    }
+
+    const DOCK_RUNNING_DOT = {
+      position: 'absolute',
+      bottom: -2,
+      left: -2,
+      width: 9,
+      height: 9,
+      borderRadius: '50%',
+      background: T.success,
+      border: `2px solid ${T.surface}`,
+    }
+
+    function DockBadge({ color, text }) {
+      return h(
+        'span',
+        {
+          title: text,
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            fontSize: 11,
+            color: T.secondary,
+            fontFamily: T.fontCode,
+            whiteSpace: 'nowrap',
+          },
+        },
+        h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: color } }),
+        text,
+      )
+    }
+
+    function DockSection({ title, count, collapsed, onToggle, children }) {
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: onToggle,
+            'aria-expanded': !collapsed,
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              width: '100%',
+              padding: '4px 2px',
+              border: 'none',
+              borderRadius: T.radiusSm,
+              background: 'transparent',
+              color: T.secondary,
+              fontSize: FONT_SMALL,
+              fontWeight: 600,
+              fontFamily: T.font,
+              textAlign: 'left',
+              cursor: 'pointer',
+            },
+          },
+          h(
+            'svg',
+            {
+              width: 12,
+              height: 12,
+              viewBox: '0 0 12 12',
+              fill: 'none',
+              'aria-hidden': 'true',
+              style: {
+                transition: 'transform 120ms ease',
+                transform: collapsed ? 'rotate(-90deg)' : 'none',
+              },
+            },
+            h('path', {
+              d: 'M3 4.5l3 3 3-3',
+              stroke: 'currentColor',
+              strokeWidth: 1.4,
+              strokeLinecap: 'round',
+              strokeLinejoin: 'round',
+            }),
+          ),
+          h('span', null, title),
+          count > 0 && h('span', { style: { color: T.tertiary, fontVariantNumeric: 'tabular-nums' } }, String(count)),
+        ),
+        !collapsed && children,
+      )
+    }
+
+    function ToolkitDock({ useSessions, useSessionStatus, openSession, useJobs, watchRows, t, jt, flags }) {
+      const S = JobsMonitor.Style
+      const tr = typeof t === 'function' ? t : (key) => key
+      const jtr = typeof jt === 'function' ? jt : (key) => key
+      const [open, setOpen] = useState(false)
+      const [collapsed, setCollapsed] = useState({ sessions: false, jobs: false })
+      const ids = useSessions((state) => state.ids) ?? EMPTY_IDS
+      const byId = useSessions((state) => state.byId) ?? EMPTY_MAP
+      const status = useSessionStatus ? useSessionStatus((state) => state) ?? EMPTY_STATUS : EMPTY_STATUS
+      const enabled = flags ?? { sessions: true, jobs: true }
+      const jobsModel = JobsMonitor.useJobsModel({ useJobs, useSessions, watchRows, active: open })
+
+      const { unread, running } = useMemo(() => {
+        const nextUnread = []
+        const nextRunning = []
+        for (const id of ids) {
+          const sessionStatus = status.get(id)
+          const summary = byId[id]
+          if (!sessionStatus || !summary || summary.blank) continue
+          const item = {
+            id,
+            title: summary.displayTitle || summary.title || id,
+            where: basename(summary.cwd),
+          }
+          if (sessionStatus.completionUnread) nextUnread.push(item)
+          else if (sessionStatus.running) nextRunning.push(item)
+        }
+        return { unread: nextUnread, running: nextRunning }
+      }, [ids, byId, status])
+
+      // Escape is the only outside gesture that closes the panel: it is meant to
+      // stay put while the page is used.
+      useEffect(() => {
+        if (!open) return undefined
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape' && !event.defaultPrevented) setOpen(false)
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [open])
+
+      const openSessionById = useCallback(
+        (id) => {
+          setOpen(false)
+          openSession?.(id)
+        },
+        [openSession],
+      )
+
+      const attention = jobsModel.attention
+      const primaryCount = unread.length > 0 ? unread.length : attention.length
+      const toggleSection = (key) => setCollapsed((value) => ({ ...value, [key]: !value[key] }))
+
+      const sessionBody = h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+        unread.length === 0 &&
+          running.length === 0 &&
+          h('div', { style: { padding: '10px 4px', fontSize: FONT_SMALL, color: T.tertiary } }, tr('dock.empty')),
+        unread.map((item) => h(SessionRow, { key: item.id, item, dot: T.warn, onOpen: openSessionById, tr })),
+        unread.length > 0 &&
+          running.length > 0 &&
+          h('div', { style: { height: 1, background: T.border, margin: '4px 2px' } }),
+        running.map((item) => h(SessionRow, { key: item.id, item, dot: T.success, onOpen: openSessionById, tr })),
+      )
+
+      return h(
+        'div',
+        { style: DOCK_ROOT_STYLE },
+        open &&
+          h(
+            'section',
+            { style: S.panel, role: 'dialog', 'aria-label': tr('dock.title') },
+            h(
+              'header',
+              { style: S.panelHeader },
+              h('div', { style: S.panelTitleBox }, h('div', { style: S.panelTitle }, tr('dock.title'))),
+              h(
+                'span',
+                {
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    justifyContent: 'flex-end',
+                  },
+                },
+                enabled.sessions &&
+                  running.length > 0 &&
+                  h(DockBadge, { color: T.success, text: `${tr('dock.group.running')} ${running.length}` }),
+                enabled.sessions &&
+                  unread.length > 0 &&
+                  h(DockBadge, { color: T.warn, text: `${tr('dock.group.unread')} ${unread.length}` }),
+                enabled.jobs &&
+                  attention.length > 0 &&
+                  h(DockBadge, { color: T.warn, text: jtr('dock.badge', { count: attention.length }) }),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: S.iconButton,
+                  onClick: () => setOpen(false),
+                  'aria-label': tr('dock.close'),
+                  title: tr('dock.close'),
+                },
+                '\u00d7',
+              ),
+            ),
+            h(
+              'div',
+              { style: S.panelBody },
+              enabled.sessions &&
+                h(
+                  DockSection,
+                  {
+                    title: tr('dock.section.sessions'),
+                    count: unread.length + running.length,
+                    collapsed: collapsed.sessions,
+                    onToggle: () => toggleSection('sessions'),
+                  },
+                  sessionBody,
+                ),
+              enabled.jobs &&
+                h(
+                  DockSection,
+                  {
+                    title: jtr('tab.label'),
+                    count: attention.length,
+                    collapsed: collapsed.jobs,
+                    onToggle: () => toggleSection('jobs'),
+                  },
+                  h(JobsMonitor.JobsList, {
+                    items: jobsModel.items,
+                    attention: jobsModel.attention,
+                    groups: jobsModel.groups,
+                    byId: jobsModel.byId,
+                    now: jobsModel.now,
+                    t: jtr,
+                  }),
+                ),
+            ),
+            h('footer', { style: S.panelFooter }, jtr('view.readonly')),
+          ),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => setOpen((value) => !value),
+            'aria-expanded': open,
+            'aria-haspopup': 'dialog',
+            style: DOCK_FAB_STYLE,
+            title: tr('dock.label'),
+            'aria-label': tr('dock.label'),
+          },
+          h(
+            'svg',
+            { width: 20, height: 20, viewBox: '0 0 20 20', fill: 'none', 'aria-hidden': 'true' },
+            h('path', {
+              d: 'M3 4.5h14v8.2h-7.6L6 16v-3.3H3z',
+              stroke: 'currentColor',
+              strokeWidth: 1.3,
+              strokeLinejoin: 'round',
+            }),
+            h('path', { d: 'M6 7.4h8M6 9.9h5', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round' }),
+            h('circle', { cx: 15.2, cy: 15.2, r: 2.4, fill: T.base, stroke: 'currentColor', strokeWidth: 1.3 }),
+          ),
+          primaryCount > 0 && h('span', { style: DOCK_FAB_BADGE }, primaryCount > 99 ? '99+' : String(primaryCount)),
+          running.length > 0 && h('span', { style: DOCK_RUNNING_DOT }),
+        ),
+      )
+    }
 
     // -----------------------------------------------------------------
     // Surface 6: restart / stop / hot-reload actions (dsh-restart).
@@ -4243,12 +4151,14 @@ return module.exports;
       'settings.storage': '开关状态保存在本机浏览器（localStorage），不随账号同步。',
       'feature.active-sessions.label': '活动会话',
       'feature.active-sessions.hint': '在右下角显示一个浮动图标：点开可查看所有工作区正在运行的会话，以及已完成但还没打开查看的会话。',
-      'dock.label': '活动会话',
-      'dock.title': '活动会话',
+      'dock.label': '活动',
+      'dock.title': '活动',
       'dock.close': '关闭',
       'dock.empty': '暂无活动会话',
       'dock.group.unread': '待查看',
       'dock.group.running': '进行中',
+      'dock.section.sessions': '活动会话',
+      'dock.section.jobs': '后台命令',
       'feature.credentials.label': '凭据设置',
       'feature.credentials.hint': '在设置页提供「凭据」页签：列出设置里引用的密钥、查看已存明文、写入与删除。',
       'cred.nav': '凭据',
@@ -4284,12 +4194,14 @@ return module.exports;
       'settings.storage': 'Switches are stored in this browser (localStorage) and are not synced across devices.',
       'feature.active-sessions.label': 'Active sessions',
       'feature.active-sessions.hint': 'A floating icon in the bottom-right corner: open it to see every workspace session that is running now, plus finished sessions you have not opened yet.',
-      'dock.label': 'Active sessions',
-      'dock.title': 'Active sessions',
+      'dock.label': 'Activity',
+      'dock.title': 'Activity',
       'dock.close': 'Close',
       'dock.empty': 'No active sessions',
       'dock.group.unread': 'To review',
       'dock.group.running': 'Running',
+      'dock.section.sessions': 'Active sessions',
+      'dock.section.jobs': 'Background jobs',
       'feature.credentials.label': 'Credentials',
       'feature.credentials.hint': 'Adds a Credentials tab to Settings: list the secret references your settings use, reveal a stored value, write or remove one.',
       'cred.nav': 'Credentials',
@@ -4326,6 +4238,13 @@ return module.exports;
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'dsh-toolkit: dictionaries')
       const t = ctx.locale.bind(NS)
+      // Registered up front: the merged dock shows jobs wording whether or not
+      // the jobs feature itself is switched on.
+      ctx.effect(
+        () => ctx.locale.register(JobsMonitor.NS, { zh: JobsMonitor.ZH, en: JobsMonitor.EN }),
+        'dsh-toolkit: jobs dictionaries',
+      )
+      const jobsT = ctx.locale.bind(JobsMonitor.NS)
       SVC = ctx
 
       // Settings page: the feature switches.
@@ -4342,25 +4261,36 @@ return module.exports;
         ),
       )
 
-      // Active sessions dock — mounted only while its feature switch is on.
+      // Merged dock — active sessions and background jobs share one floating entry
+      // and one panel with two collapsible sections. Mounted while either feature
+      // is on; the panel stays open until its own toggle closes it.
       ctx.effect(() => {
         let disposeDock = null
         const sync = () => {
+          const sessionsOn = isFeatureEnabled('active-sessions')
+          const jobsService = ctx.jobs
+          const jobsOn = isFeatureEnabled('jobs-monitor') && Boolean(jobsService)
           if (disposeDock) {
             disposeDock()
             disposeDock = null
           }
-          if (!isFeatureEnabled('active-sessions')) return
+          if (!sessionsOn && !jobsOn) return
           disposeDock = ctx.slots.inject('shell.overlay', () =>
             ctx.slots.register(
               {
                 name: 'shell.overlay',
-                id: 'dsh-toolkit.active-sessions',
+                id: 'dsh-toolkit/dock',
                 order: 50,
                 locale: NS,
-                inject: () => ({ openSession: (id) => ctx.uiWorkspace.openSession(id) }),
+                inject: () => ({
+                  openSession: (id) => ctx.uiWorkspace.openSession(id),
+                  watchRows: (id) => jobsService.watchRows(id),
+                  jt: jobsT,
+                  hooks: { jobs: jobsService.state, sessions: ctx.sessions.list },
+                  flags: { sessions: sessionsOn, jobs: jobsOn },
+                }),
               },
-              ActiveSessionsDock,
+              ToolkitDock,
             ),
           )
         }
@@ -4371,7 +4301,7 @@ return module.exports;
           if (disposeDock) disposeDock()
           disposeDock = null
         }
-      }, 'dsh-toolkit: active-sessions dock')
+      }, 'dsh-toolkit: merged dock')
 
       // Credentials page — migrated from the standalone @local plugin. It takes
       // over the 'credentials' settings section while its switch is on.
@@ -4440,23 +4370,14 @@ return module.exports;
         }
       }, 'dsh-toolkit: plot and flow fences')
 
-      // background jobs — a conversation tab plus the floating entry.
-      ctx.effect(
-        () => ctx.locale.register(JobsMonitor.NS, { zh: JobsMonitor.ZH, en: JobsMonitor.EN }),
-        'dsh-toolkit: jobs monitor dictionaries',
-      )
-      const jobsT = ctx.locale.bind(JobsMonitor.NS)
+      // background jobs — the conversation tab. The global view lives in the
+      // merged dock above.
       ctx.effect(() => {
         let disposeTab = null
-        let disposeFab = null
         const syncJobs = () => {
           if (disposeTab) {
             disposeTab()
             disposeTab = null
-          }
-          if (disposeFab) {
-            disposeFab()
-            disposeFab = null
           }
           if (!isFeatureEnabled('jobs-monitor')) return
           const jobs = ctx.jobs
@@ -4475,28 +4396,15 @@ return module.exports;
               }),
             }, JobsMonitor.SessionJobsView),
           )
-          disposeFab = ctx.slots.inject('shell.overlay', () =>
-            ctx.slots.register({
-              name: 'shell.overlay',
-              id: 'dsh-toolkit/jobs/floating',
-              locale: JobsMonitor.NS,
-              inject: () => ({
-                watchRows: (id) => jobs.watchRows(id),
-                hooks: { jobs: jobs.state, sessions: ctx.sessions.list },
-              }),
-            }, JobsMonitor.FloatingMonitor),
-          )
         }
         syncJobs()
         const unsubscribe = subscribeFeatureChanges(syncJobs)
         return () => {
           unsubscribe()
           if (disposeTab) disposeTab()
-          if (disposeFab) disposeFab()
           disposeTab = null
-          disposeFab = null
         }
-      }, 'dsh-toolkit: jobs monitor surfaces')
+      }, 'dsh-toolkit: jobs conversation tab')
 
       // restart / stop / hot reload — the client half mounts its own DOM.
       ctx.effect(() => {
