@@ -82,6 +82,12 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.jobs-monitor.hint',
         defaultEnabled: true,
       },
+      {
+        id: 'restart',
+        labelKey: 'feature.restart.label',
+        hintKey: 'feature.restart.hint',
+        defaultEnabled: true,
+      },
     ]
 
     // -----------------------------------------------------------------
@@ -3678,6 +3684,556 @@ window.__ModuleLoader__.load({
     })()
 
     // -----------------------------------------------------------------
+    // Surface 6: restart / stop / hot-reload actions (dsh-restart).
+    // Migrated from the standalone dsh-restart plugin. It mounts its buttons by
+    // observing the shell DOM, so it needs no slot; the feature switch decides
+    // whether mount() ever runs. The Node half owns the loopback routes.
+    // -----------------------------------------------------------------
+    const RestartClient = (() => {
+var module = { exports: {} }; var exports = module.exports;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// src/client.js
+var client_exports = {};
+__export(client_exports, {
+  apply: () => apply,
+  mount: () => mount,
+  inject: () => inject
+});
+module.exports = __toCommonJS(client_exports);
+var inject = [];
+var STATUS_URL = "/api/dsh-restart/status";
+var RESTART_URL = "/api/dsh-restart/restart";
+var STOP_URL = "/api/dsh-restart/stop";
+var HOT_URL = "/api/dsh-restart/hot";
+var POLL_MS = 1200;
+var CONFIG_REFRESH_MS = 15e3;
+var DEFAULTS = {
+  unit: "dsh-web.service",
+  confirmRestart: true,
+  confirmStop: true,
+  showMenuRestart: true,
+  showMenuStop: true,
+  labelRestart: "\u91CD\u542F",
+  labelStop: "\u5173\u95ED",
+  showHotRestart: true,
+  showSidebarHard: true,
+  reloadAfter: true,
+  pollTimeoutMs: 9e4
+};
+var SIGNED_IN_LABEL = /^(退出登录|登出|注销|sign\s*out|log\s*out|logout)$/i;
+var SIGNED_OUT_LABEL = /^(登录|登入|sign\s*in|log\s*in|login)$/i;
+var ICON_REFRESH = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.8"/><path d="M13.2 3.1v2.6h-2.6"/></svg>';
+var ICON_POWER = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v5"/><path d="M4.7 4.6a4.8 4.8 0 1 0 6.6 0"/></svg>';
+var ICON_HARD = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8a6 6 0 0 1 6-6 6.5 6.5 0 0 1 4.49 1.83L14 5.33"/><path d="M14 2v3.33h-3.33"/><path d="M14 8a6 6 0 0 1-6 6 6.5 6.5 0 0 1-4.49-1.83L2 10.67"/><path d="M5.33 10.67H2v3.33"/></svg>';
+var ICON_BOLT = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8.8 1.8 3.9 9h3.2l-.9 5.2L11.9 7H8.7l.1-5.2z"/></svg>';
+var state = {
+  settings: { ...DEFAULTS },
+  hotBusy: false,
+  disposed: false
+};
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function readStatus() {
+  try {
+    const response = await fetch(STATUS_URL, { method: "GET", cache: "no-store" });
+    if (!response.ok) return void 0;
+    return await response.json();
+  } catch {
+    return void 0;
+  }
+}
+async function refreshSettings() {
+  const status = await readStatus();
+  if (status?.settings !== void 0) {
+    state.settings = { ...DEFAULTS, ...status.settings };
+  }
+  return status;
+}
+async function postJson(url) {
+  let data;
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}"
+    });
+    try {
+      data = await response.json();
+    } catch {
+      data = void 0;
+    }
+    if (!response.ok) {
+      throw new Error(data?.error ?? `HTTP ${response.status}`);
+    }
+    return data ?? { ok: true };
+  } catch (error) {
+    if (error instanceof TypeError) return void 0;
+    throw error;
+  }
+}
+var toastTimer = 0;
+function toast(message, tone = "info") {
+  let node = document.getElementById("dsh-restart-toast");
+  if (node === null) {
+    node = document.createElement("div");
+    node.id = "dsh-restart-toast";
+    node.setAttribute("role", "status");
+    node.dataset.tone = tone;
+    node.style.cssText = [
+      "position:fixed",
+      "left:50%",
+      "bottom:28px",
+      "transform:translateX(-50%)",
+      "z-index:10000",
+      "max-width:min(520px,calc(100vw - 48px))",
+      "padding:10px 16px",
+      "border-radius:999px",
+      "background:rgba(32,32,32,.92)",
+      "color:#f5f5f5",
+      "font:13px/1.45 ui-sans-serif,system-ui,sans-serif",
+      "box-shadow:0 6px 24px rgba(0,0,0,.35)",
+      "border:1px solid rgba(255,255,255,.12)",
+      "backdrop-filter:blur(8px)",
+      "text-align:center",
+      "pointer-events:none"
+    ].join(";");
+    document.body.appendChild(node);
+  }
+  node.dataset.tone = tone;
+  if (tone === "error") node.style.borderColor = "rgba(255,120,120,.6)";
+  else node.style.borderColor = "rgba(255,255,255,.12)";
+  node.textContent = message;
+  node.style.display = "block";
+  clearTimeout(toastTimer);
+  if (tone !== "error") {
+    toastTimer = setTimeout(() => {
+      node.style.display = "none";
+    }, 6e3);
+  }
+}
+async function waitUntilDown(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(400);
+    const status = await readStatus();
+    if (status === void 0) return true;
+  }
+  return false;
+}
+async function waitUntilUp(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(POLL_MS);
+    const status = await readStatus();
+    if (status !== void 0) return true;
+  }
+  return false;
+}
+async function restartAction() {
+  const settings = state.settings;
+  if (settings.confirmRestart && !window.confirm(`\u786E\u5B9A\u91CD\u542F ${settings.unit || "DSH"} \u5417\uFF1F\u670D\u52A1\u6062\u590D\u540E\u9875\u9762\u4F1A\u81EA\u52A8\u5237\u65B0\u3002`)) {
+    return;
+  }
+  toast("\u6B63\u5728\u91CD\u542F DSH\u2026");
+  try {
+    await postJson(RESTART_URL);
+  } catch (error) {
+    toast(`\u91CD\u542F\u8BF7\u6C42\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "error");
+    return;
+  }
+  const wentDown = await waitUntilDown(Math.min(2e4, settings.pollTimeoutMs));
+  if (!wentDown) {
+    toast("\u670D\u52A1\u6CA1\u6709\u505C\u6B62\u54CD\u5E94\uFF0C\u8BF7\u68C0\u67E5 systemd \u5355\u5143\u540D\u6216\u6743\u9650\u3002", "error");
+    return;
+  }
+  if (!settings.reloadAfter) {
+    toast("DSH \u5DF2\u91CD\u542F\u3002");
+    return;
+  }
+  const recovered = await waitUntilUp(settings.pollTimeoutMs);
+  if (!recovered) {
+    toast("\u7B49\u5F85\u8D85\u65F6\uFF1A\u8BF7\u624B\u52A8\u5237\u65B0\u9875\u9762\u3002", "error");
+    return;
+  }
+  toast("DSH \u5DF2\u6062\u590D\uFF0C\u6B63\u5728\u5237\u65B0\u2026");
+  setTimeout(() => location.reload(), 400);
+}
+async function stopAction() {
+  const settings = state.settings;
+  if (settings.confirmStop && !window.confirm(`\u4EC5\u5173\u95ED ${settings.unit || "DSH"}\uFF0C\u4E0D\u81EA\u52A8\u91CD\u542F\u3002\u786E\u5B9A\u5417\uFF1F`)) {
+    return;
+  }
+  toast("\u6B63\u5728\u5173\u95ED DSH\u2026");
+  try {
+    await postJson(STOP_URL);
+  } catch (error) {
+    toast(`\u5173\u95ED\u8BF7\u6C42\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "error");
+    return;
+  }
+  const wentDown = await waitUntilDown(Math.min(2e4, settings.pollTimeoutMs));
+  toast(wentDown ? "DSH \u5DF2\u5173\u95ED\uFF0C\u53EF\u4EE5\u5173\u95ED\u6B64\u9875\u9762\u4E86\u3002" : "\u5173\u95ED\u8BF7\u6C42\u5DF2\u53D1\u9001\uFF1B\u82E5\u670D\u52A1\u4ECD\u5728\u8FD0\u884C\u8BF7\u68C0\u67E5 systemd\u3002", wentDown ? "info" : "error");
+}
+async function hotRestartAction() {
+  if (state.hotBusy) return;
+  state.hotBusy = true;
+  toast("\u6B63\u5728\u70ED\u91CD\u542F\uFF08\u91CD\u8F7D\u63D2\u4EF6\u4E0E\u914D\u7F6E\uFF09\u2026");
+  try {
+    const result = await postJson(HOT_URL);
+    const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
+    if (warnings.length > 0) {
+      toast(`\u70ED\u91CD\u542F\u5B8C\u6210\uFF0C\u6709 ${warnings.length} \u6761\u8B66\u544A\uFF0C\u8BE6\u89C1\u670D\u52A1\u7AEF\u65E5\u5FD7\u3002`, "info");
+    } else if (state.settings.reloadAfter) {
+      toast("\u70ED\u91CD\u542F\u5B8C\u6210\uFF0C\u6B63\u5728\u5237\u65B0\u9875\u9762\u2026");
+      setTimeout(() => location.reload(), 500);
+    } else {
+      toast("\u70ED\u91CD\u542F\u5B8C\u6210\u3002");
+    }
+  } catch (error) {
+    toast(`\u70ED\u91CD\u542F\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, "error");
+  } finally {
+    state.hotBusy = false;
+  }
+}
+async function hardRefreshAction() {
+  toast("\u6B63\u5728\u786C\u5237\u65B0\uFF1A\u6E05\u7A7A\u7F13\u5B58\u5E76\u91CD\u65B0\u52A0\u8F7D\u2026");
+  try {
+    if (typeof caches !== "undefined" && typeof caches.keys === "function") {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((key) => caches.delete(key)));
+    }
+  } catch {
+  }
+  await sleep(150);
+  const url = new URL(location.href);
+  url.searchParams.set("_dsh_hard", String(Date.now()));
+  try {
+    location.replace(url.toString());
+  } catch {
+    location.reload();
+  }
+}
+function closeMenu(menu) {
+  try {
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+  } catch {
+  }
+}
+function leafTextSpans(button) {
+  return Array.from(button.querySelectorAll("span")).filter(
+    (span) => span.children.length === 0 && span.textContent.trim() !== ""
+  );
+}
+function isAuthItem(button) {
+  const text = button.textContent.trim();
+  if (SIGNED_IN_LABEL.test(text) || SIGNED_OUT_LABEL.test(text)) return true;
+  return leafTextSpans(button).some((span) => {
+    const label = span.textContent.trim();
+    return SIGNED_IN_LABEL.test(label) || SIGNED_OUT_LABEL.test(label);
+  });
+}
+function decorateItem(clone, kind, labelText, iconSvg) {
+  clone.setAttribute("data-dsh-restart-item", kind);
+  const button = clone.matches('button[role="menuitem"]') ? clone : clone.querySelector('button[role="menuitem"]');
+  if (button === null) return void 0;
+  button.removeAttribute("aria-haspopup");
+  button.removeAttribute("aria-current");
+  button.removeAttribute("aria-keyshortcuts");
+  button.removeAttribute("aria-disabled");
+  button.disabled = false;
+  const spans = Array.from(button.querySelectorAll("span"));
+  const textSpan = leafTextSpans(button).at(-1);
+  const iconSpan = spans.find((span) => span !== textSpan);
+  if (iconSpan !== void 0) iconSpan.innerHTML = iconSvg;
+  if (textSpan !== void 0) textSpan.textContent = labelText;
+  else button.insertAdjacentHTML("beforeend", `<span>${labelText}</span>`);
+  for (const span of spans) {
+    if (span !== textSpan && span !== iconSpan) span.remove();
+  }
+  button.setAttribute("aria-label", labelText);
+  return button;
+}
+function dedupeByLabel(menu) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const button of menu.querySelectorAll('button[role="menuitem"]')) {
+    const label = button.textContent.trim();
+    if (label === "") continue;
+    if (seen.has(label)) {
+      ;
+      (button.closest("[data-dsh-restart-item]") ?? button.parentElement ?? button).remove();
+      continue;
+    }
+    seen.add(label);
+  }
+}
+function injectMenuItems(menu) {
+  if (menu.querySelector("[data-dsh-restart-item]") !== null) return;
+  const buttons = Array.from(menu.querySelectorAll('button[role="menuitem"]'));
+  const anchor = buttons.find((button) => isAuthItem(button));
+  if (anchor === void 0) return;
+  const settings = state.settings;
+  let previous = anchor;
+  if (settings.showMenuRestart) {
+    const restartItem = menuItemClone(anchor);
+    if (restartItem === void 0) return;
+    const button = decorateItem(restartItem.node, "restart", settings.labelRestart, ICON_REFRESH);
+    if (button !== void 0) {
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMenu(menu);
+        void restartAction();
+      });
+      restartItem.reference.after(restartItem.node);
+      previous = restartItem.node;
+    }
+  }
+  if (settings.showMenuStop) {
+    const stopItem = menuItemClone(anchor);
+    if (stopItem === void 0) return;
+    const button = decorateItem(stopItem.node, "stop", settings.labelStop, ICON_POWER);
+    if (button !== void 0) {
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMenu(menu);
+        void stopAction();
+      });
+      previous.after(stopItem.node);
+    }
+  }
+}
+function menuItemClone(anchor) {
+  const wrapper = anchor.parentElement;
+  const wrapsSingleItem = wrapper !== null && wrapper.getAttribute("role") !== "menu" && wrapper.querySelectorAll('button[role="menuitem"]').length === 1;
+  return {
+    node: wrapsSingleItem ? wrapper.cloneNode(true) : anchor.cloneNode(true),
+    reference: wrapsSingleItem ? wrapper : anchor
+  };
+}
+function ensureAccountMenu(menu) {
+  if (menu.querySelector("[data-dsh-restart-item]") === null) injectMenuItems(menu);
+  if (!state.settings.showMenuRestart) {
+    menu.querySelectorAll('[data-dsh-restart-item="restart"]').forEach((node) => node.remove());
+  }
+  if (!state.settings.showMenuStop) {
+    menu.querySelectorAll('[data-dsh-restart-item="stop"]').forEach((node) => node.remove());
+  }
+  for (const kind of ["restart", "stop"]) {
+    menu.querySelectorAll(`[data-dsh-restart-item="${kind}"]`).forEach((node, index) => {
+      if (index > 0) node.remove();
+    });
+  }
+  dedupeByLabel(menu);
+}
+function ensureMenus() {
+  const menus = Array.from(document.querySelectorAll('[role="menu"]'));
+  for (const menu of menus) {
+    if (menu.closest("[data-dsh-restart-item]") !== null) continue;
+    const buttons = Array.from(menu.querySelectorAll('button[role="menuitem"]'));
+    try {
+      if (buttons.some((button) => isAuthItem(button))) ensureAccountMenu(menu);
+    } catch (error) {
+      console.warn("[dsh-restart] menu injection failed:", error);
+    }
+  }
+}
+var hotButton;
+var hardButton;
+function createSidebarButton(options) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.setAttribute(options.attribute, "");
+  button.setAttribute("aria-label", options.label);
+  button.title = options.hint;
+  button.innerHTML = options.icon;
+  button.style.cssText = [
+    "display:inline-flex",
+    "align-items:center",
+    "justify-content:center",
+    "flex:none",
+    "width:28px",
+    "height:28px",
+    "padding:0",
+    "border:0",
+    "border-radius:6px",
+    "background:transparent",
+    "color:inherit",
+    "opacity:.72",
+    "cursor:pointer"
+  ].join(";");
+  button.addEventListener("mouseenter", () => {
+    button.style.opacity = "1";
+    button.style.background = "var(--dsw-alias-interactive-bg-hover, var(--dsh-hover, rgba(128,128,128,.14)))";
+  });
+  button.addEventListener("mouseleave", () => {
+    button.style.opacity = ".72";
+    button.style.background = "transparent";
+  });
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    options.onClick();
+  });
+  return button;
+}
+function hotButtonNode() {
+  if (hotButton === void 0) {
+    hotButton = createSidebarButton({
+      attribute: "data-dsh-restart-hot",
+      label: "\u70ED\u91CD\u542F DSH\uFF08\u91CD\u8F7D\u63D2\u4EF6\u4E0E\u914D\u7F6E\uFF09",
+      hint: "\u70ED\u91CD\u542F\uFF1A\u8FDB\u7A0B\u5185\u91CD\u8F7D\u63D2\u4EF6\u4E0E\u914D\u7F6E\uFF0C\u4E0D\u9000\u51FA\u8FDB\u7A0B",
+      icon: ICON_BOLT,
+      onClick: () => void hotRestartAction()
+    });
+  }
+  return hotButton;
+}
+function hardButtonNode() {
+  if (hardButton === void 0) {
+    hardButton = createSidebarButton({
+      attribute: "data-dsh-restart-hard",
+      label: "\u786C\u5237\u65B0\uFF08\u6E05\u7A7A\u7F13\u5B58\u5E76\u91CD\u65B0\u52A0\u8F7D\uFF09",
+      hint: "\u786C\u5237\u65B0\uFF1A\u6E05\u7A7A\u6D4F\u89C8\u5668\u7F13\u5B58\u5E76\u91CD\u65B0\u52A0\u8F7D\u9875\u9762",
+      icon: ICON_HARD,
+      onClick: () => void hardRefreshAction()
+    });
+  }
+  return hardButton;
+}
+function sidebarAnchor() {
+  const drawer = document.querySelector("[data-sidebar-drawer]");
+  if (drawer !== null && !drawer.hasAttribute("data-sidebar-collapsed")) {
+    const inner = drawer.querySelector("button[data-sidebar-toggle]");
+    if (inner !== null) return inner;
+  }
+  const opener = document.querySelector("button[data-sidebar-opener]");
+  if (opener !== null) return opener;
+  const toggle = document.querySelector("button[data-sidebar-toggle]");
+  if (toggle === null) return void 0;
+  if (toggle.closest("[data-sidebar-collapsed]") !== null) return void 0;
+  return toggle;
+}
+function dropSidebarButton(kind) {
+  document.querySelectorAll(`[data-dsh-restart-${kind}]`).forEach((node) => node.remove());
+  if (kind === "hot") hotButton = void 0;
+  else hardButton = void 0;
+}
+function ensureSidebarButtons() {
+  const anchor = sidebarAnchor();
+  if (anchor === void 0) {
+    dropSidebarButton("hot");
+    dropSidebarButton("hard");
+    return;
+  }
+  if (!state.settings.showHotRestart) dropSidebarButton("hot");
+  if (!state.settings.showSidebarHard) dropSidebarButton("hard");
+  const desired = [];
+  if (state.settings.showHotRestart) desired.push(hotButtonNode());
+  if (state.settings.showSidebarHard) desired.push(hardButtonNode());
+  let reference = anchor;
+  for (let index = desired.length - 1; index >= 0; index -= 1) {
+    const node = desired[index];
+    if (node.nextElementSibling !== reference) reference.before(node);
+    reference = node;
+  }
+  document.querySelectorAll("[data-dsh-restart-hot]").forEach((node) => {
+    if (node !== hotButton) node.remove();
+  });
+  document.querySelectorAll("[data-dsh-restart-hard]").forEach((node) => {
+    if (node !== hardButton) node.remove();
+  });
+}
+function apply(ctx) {
+  let dispose = () => {
+  };
+  try {
+    dispose = mount();
+  } catch (error) {
+    console.warn("[dsh-restart] mount failed:", error);
+  }
+  ctx.effect(() => dispose, "dsh-restart: ui mount");
+}
+function mount() {
+  const previousDispose = window.__dshRestartDispose;
+  if (typeof previousDispose === "function") {
+    try {
+      previousDispose();
+    } catch {
+    }
+  }
+  let scheduled = false;
+  let stopped = false;
+  const ensureAll = () => {
+    if (stopped) return;
+    try {
+      ensureSidebarButtons();
+      ensureMenus();
+    } catch (error) {
+      console.warn("[dsh-restart] inject failed:", error);
+    }
+  };
+  const schedule = () => {
+    if (scheduled || stopped) return;
+    scheduled = true;
+    setTimeout(() => {
+      scheduled = false;
+      ensureAll();
+    }, 60);
+  };
+  const observer = new MutationObserver(schedule);
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["data-sidebar-opener", "data-sidebar-collapsed"]
+  });
+  const refreshTimer = setInterval(() => {
+    void refreshSettings().then(() => ensureAll());
+  }, CONFIG_REFRESH_MS);
+  void refreshSettings().then(() => ensureAll());
+  const dispose = () => {
+    stopped = true;
+    observer.disconnect();
+    clearInterval(refreshTimer);
+    if (hotButton !== void 0) {
+      hotButton.remove();
+      hotButton = void 0;
+    }
+    if (hardButton !== void 0) {
+      hardButton.remove();
+      hardButton = void 0;
+    }
+    document.querySelectorAll("[data-dsh-restart-item]").forEach((node2) => node2.remove());
+    const node = document.getElementById("dsh-restart-toast");
+    if (node !== null) node.remove();
+    if (window.__dshRestartDispose === dispose) window.__dshRestartDispose = void 0;
+  };
+  window.__dshRestartDispose = dispose;
+  return dispose;
+}
+return module.exports;
+    })()
+
+    // -----------------------------------------------------------------
     // Dictionaries. The active locale picks one; keys fall back to the key
     // itself when a translation is missing.
     // -----------------------------------------------------------------
@@ -3719,6 +4275,8 @@ window.__ModuleLoader__.load({
       'feature.plot-flow.hint': '对话里的 ```plot 画函数曲线（可缩放拖拽）、```flow 画流程/架构图（自动分层、点击高亮）。',
       'feature.jobs-monitor.label': '后台任务监控',
       'feature.jobs-monitor.hint': '对话页签汇总本会话运行中的后台命令；右下角浮动入口汇总所有工作区，可拖动。',
+      'feature.restart.label': '重启 / 热重载',
+      'feature.restart.hint': '账户菜单里的重启与关闭、侧栏热重启与硬刷新按钮。具体行为在下方「重启」配置里。',
     }
     const EN = {
       'section.label': 'Toolkit',
@@ -3758,6 +4316,8 @@ window.__ModuleLoader__.load({
       'feature.plot-flow.hint': 'Interactive ```plot function charts (zoom and drag) and ```flow diagrams (auto layered, click to highlight) inside chat.',
       'feature.jobs-monitor.label': 'Background jobs monitor',
       'feature.jobs-monitor.hint': 'A conversation tab for this session’s live jobs plus a draggable floating entry that aggregates every workspace.',
+      'feature.restart.label': 'Restart / hot reload',
+      'feature.restart.hint': 'Restart and close items in the account menu, plus the sidebar hot-reload and hard-refresh buttons. The exact commands live in the restart settings below.',
     }
 
     // -----------------------------------------------------------------
@@ -3937,6 +4497,35 @@ window.__ModuleLoader__.load({
           disposeFab = null
         }
       }, 'dsh-toolkit: jobs monitor surfaces')
+
+      // restart / stop / hot reload — the client half mounts its own DOM.
+      ctx.effect(() => {
+        let dispose = null
+        const mountRestart = () => {
+          try {
+            dispose = RestartClient.mount()
+          } catch (error) {
+            console.warn('[dsh-toolkit] restart mount failed:', error)
+          }
+        }
+        const syncRestart = () => {
+          if (!isFeatureEnabled('restart')) {
+            if (dispose) {
+              dispose()
+              dispose = null
+            }
+            return
+          }
+          if (!dispose) mountRestart()
+        }
+        syncRestart()
+        const unsubscribe = subscribeFeatureChanges(syncRestart)
+        return () => {
+          unsubscribe()
+          if (dispose) dispose()
+          dispose = null
+        }
+      }, 'dsh-toolkit: restart actions')
     }
 
     return {

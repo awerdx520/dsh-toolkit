@@ -41,6 +41,7 @@
     }
   },
   "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0",
     "js-yaml": "^4.3.3"
   }
 }
