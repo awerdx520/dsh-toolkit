@@ -1,0 +1,5 @@
+# Mounts this package as one Loader row. The client half (client.js) is
+# discovered through package.json → dsh.client.
+- insert:
+    - id: "dsh-toolkit:toolkit"
+      name: "dsh-toolkit"

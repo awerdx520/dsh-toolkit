@@ -1,0 +1,33 @@
+{
+  "name": "dsh-toolkit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DSH 功能合集包：一个插件承载多个可独立开关的小功能，减少插件数量。",
+  "keywords": ["dsh", "dsh-plugin", "dsh-bundle", "toolkit"],
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh.md"
+  ],
+  "icon": "./icon.svg",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}
