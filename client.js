@@ -451,28 +451,71 @@ window.__ModuleLoader__.load({
     }
 
     function FeatureRow({ feature, enabled, first, onToggle, tr }) {
+      const toggle = () => onToggle(!enabled)
       return h(
-        'label',
+        'div',
         {
+          role: 'switch',
+          'aria-checked': enabled,
+          'aria-label': tr(feature.labelKey),
+          tabIndex: 0,
+          onClick: toggle,
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              toggle()
+            }
+          },
           style: {
             display: 'flex',
-            alignItems: 'flex-start',
-            gap: 10,
+            alignItems: 'center',
+            gap: 12,
             padding: '12px 14px',
             borderTop: first ? 'none' : `1px solid ${T.border}`,
             cursor: 'pointer',
+            userSelect: 'none',
           },
         },
-        h('span', { style: { flex: '1 1 auto', minWidth: 0 } },
+        h(
+          'span',
+          { style: { flex: '1 1 auto', minWidth: 0 } },
           h('span', { style: { display: 'block', fontSize: FONT_SMALL, fontWeight: 600, color: T.text } }, tr(feature.labelKey)),
-          h('span', { style: { display: 'block', marginTop: 2, fontSize: 11, color: T.tertiary, lineHeight: 1.5 } }, tr(feature.hintKey)),
+          h(
+            'span',
+            { style: { display: 'block', marginTop: 2, fontSize: 11, color: T.tertiary, lineHeight: 1.5 } },
+            tr(feature.hintKey),
+          ),
         ),
-        h('input', {
-          type: 'checkbox',
-          checked: enabled,
-          onChange: (event) => onToggle(event.target.checked),
-          style: { flex: '0 0 auto', width: 16, height: 16, marginTop: 2, accentColor: T.success, cursor: 'pointer' },
-        }),
+        // The switch itself: a pill track with a sliding knob. The whole row is
+        // the click target, so this stays a decoration, not a nested button.
+        h(
+          'span',
+          {
+            'aria-hidden': 'true',
+            style: {
+              flex: '0 0 auto',
+              position: 'relative',
+              width: 40,
+              height: 22,
+              borderRadius: 11,
+              background: enabled ? T.success : T.borderStrong,
+              transition: 'background-color 160ms ease',
+            },
+          },
+          h('span', {
+            style: {
+              position: 'absolute',
+              top: 2,
+              left: enabled ? 20 : 2,
+              width: 18,
+              height: 18,
+              borderRadius: '50%',
+              background: T.surface,
+              boxShadow: '0 1px 2px rgba(0, 0, 0, 0.25)',
+              transition: 'left 160ms ease',
+            },
+          }),
+        ),
       )
     }
 
