@@ -31,6 +31,15 @@ curl -X POST http://127.0.0.1:3080/api/dsh-restart/hot
 
 > `file:` 会把仓库**复制**进 node_modules，之后改仓库不再生效；用 `link:`。仓库自己的依赖（`js-yaml`、`@deepseek-ai/schemastery`）需要 `pnpm install`。
 
+没有本地仓库、想直接跟 GitHub 时：
+
+```bash
+cd ~/.dsh/profiles/web
+pnpm add github:awerdx520/dsh-toolkit
+```
+
+（`link:` 用于本地开发改一行生效；`github:` 用于其他机器，升级靠改 tag/重新 add。）
+
 ## 新增一个功能
 
 1. 在 `client.js` 的 `FEATURES` 里加一条：`{ id, labelKey, hintKey, defaultEnabled }`。
