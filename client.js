@@ -76,6 +76,12 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.plot-flow.hint',
         defaultEnabled: true,
       },
+      {
+        id: 'jobs-monitor',
+        labelKey: 'feature.jobs-monitor.label',
+        hintKey: 'feature.jobs-monitor.hint',
+        defaultEnabled: true,
+      },
     ]
 
     // -----------------------------------------------------------------
@@ -2607,6 +2613,1071 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------
+    // Surface 5: background jobs monitor (conversation.view tab + shell.overlay).
+    // Migrated from the standalone dsh-jobs-monitor plugin. The component code,
+    // the styles and the dictionaries are unchanged; only the registrations and
+    // the locale namespace binding moved into this factory. Everything lives in
+    // one IIFE so the file's module-scope helpers stay untouched.
+    // -----------------------------------------------------------------
+    const JobsMonitor = (() => {
+      const React = require('react')
+      const { useEffect, useMemo, useRef, useState } = React
+      const h = React.createElement
+
+      /** Locale namespace of every string this plugin shows. */
+      const NS = 'jobs-monitor'
+
+      /** A live job older than this is called out as long-running. */
+      const LONG_RUNNING_MS = 10 * 60 * 1000
+
+      /**
+       * A live job joins the attention list once it has been running this long.
+       * Deliberately separate from {@link LONG_RUNNING_MS}: the list should pick
+       * up a job after about a minute, while the badge keeps meaning "this one
+       * has been running for a while".
+       */
+      const ATTENTION_MS = 60 * 1000
+
+      /** One roster stream per session; this only bounds a pathological list. */
+      const MAX_WATCHED_SESSIONS = 120
+
+      /** Pointer travel, in pixels, before a press on the floating entry counts as a drag. */
+      const DRAG_THRESHOLD = 4
+
+      /** Gap, in pixels, kept between the floating entry and the viewport edge. */
+      const EDGE_GAP = 8
+
+      /** Where the dragged position of the floating entry is remembered. */
+      const FLOATING_OFFSET_KEY = 'jobs-monitor.floating.offset'
+
+      /** Stable empties so a session with nothing to show keeps one reference. */
+      const NO_JOBS = Object.freeze([])
+      const NO_IDS = Object.freeze([])
+      const NO_MAP = Object.freeze({})
+
+      // ---------------------------------------------------------------------
+      // Locales: `zh` and `en` dictionaries registered under this plugin's
+      // namespace, so every string below follows the app's language setting.
+      // ---------------------------------------------------------------------
+      const ZH = {
+        'tab.label': '后台命令',
+        'view.title': '后台命令监控',
+        'view.subtitle.global': '所有会话需要关注的后台命令',
+        'view.count': '{count} 个需要关注',
+        'view.scope.session': '只计当前会话',
+        'view.readonly': '只读汇总 · 随后台作业记录自动刷新',
+        'view.open': '打开后台命令监控',
+        'view.close': '关闭',
+        'view.dragHint': '按住可拖动位置',
+        'view.empty.session.title': '本会话没有需要关注的后台命令',
+        'view.empty.session.hint': '只列运行超过 1 分钟或命中高风险模式的作业；完整轨迹见「轨迹」标签页。',
+        'view.empty.global.title': '所有会话都没有需要关注的后台命令',
+        'view.empty.global.hint': '只列运行超过 1 分钟或命中高风险模式的作业；完整轨迹见「轨迹」标签页。',
+        'view.running': '运行中 {count} 个 · 只列长时间运行或高风险',
+        'row.started': '开始 {time}',
+        'row.elapsed': '已运行 {duration}',
+        'group.unowned': '未归属会话',
+        'session.unknown': '会话 {id}…',
+        'status.running': '运行中',
+        'status.stopping': '停止中',
+        'status.completed': '已完成',
+        'status.killed': '已终止',
+        'status.failed': '已失败',
+        'badge.long': '长时间运行',
+        'badge.risk': '高风险',
+        'duration.hours': '{hours} 小时 {minutes} 分',
+        'duration.minutes': '{minutes} 分 {seconds} 秒',
+        'duration.seconds': '{seconds} 秒',
+        'risk.rmRecursive': '递归删除',
+        'risk.sudo': '提权执行',
+        'risk.mkfs': '格式化磁盘',
+        'risk.dd': '裸写块设备',
+        'risk.chmod': '放开全部权限',
+        'risk.gitForce': '强制推送',
+        'risk.gitReset': '丢弃本地提交',
+        'risk.pipeShell': '管道执行远程脚本',
+        'risk.power': '关机或重启',
+        'risk.kill9': '强制结束进程',
+        'risk.sqlDrop': '删除数据库对象',
+        'risk.publish': '发布软件包',
+        'risk.docker': '批量清理容器',
+      }
+
+      const EN = {
+        'tab.label': 'Jobs',
+        'view.title': 'Background jobs',
+        'view.subtitle.global': 'Background jobs in every session that need attention',
+        'view.count': '{count} to watch',
+        'view.scope.session': 'this session only',
+        'view.readonly': 'Read-only summary · follows the job records',
+        'view.open': 'Open the background job monitor',
+        'view.close': 'Close',
+        'view.dragHint': 'hold to move',
+        'view.empty.session.title': 'No background job in this session needs attention',
+        'view.empty.session.hint': 'Only jobs running past 1 minute or matching a risk pattern are listed; the full trail stays in the Trajectory tab.',
+        'view.empty.global.title': 'No background job in any session needs attention',
+        'view.empty.global.hint': 'Only jobs running past 1 minute or matching a risk pattern are listed; the full trail stays in the Trajectory tab.',
+        'view.running': '{count} running · long-running or high-risk only',
+        'row.started': 'started {time}',
+        'row.elapsed': 'elapsed {duration}',
+        'group.unowned': 'Unattributed',
+        'session.unknown': 'session {id}…',
+        'status.running': 'running',
+        'status.stopping': 'stopping',
+        'status.completed': 'completed',
+        'status.killed': 'killed',
+        'status.failed': 'failed',
+        'badge.long': 'long-running',
+        'badge.risk': 'high risk',
+        'duration.hours': '{hours}h {minutes}m',
+        'duration.minutes': '{minutes}m {seconds}s',
+        'duration.seconds': '{seconds}s',
+        'risk.rmRecursive': 'recursive delete',
+        'risk.sudo': 'privileged',
+        'risk.mkfs': 'format disk',
+        'risk.dd': 'raw device write',
+        'risk.chmod': 'world-writable',
+        'risk.gitForce': 'force push',
+        'risk.gitReset': 'discard commits',
+        'risk.pipeShell': 'remote script pipe',
+        'risk.power': 'power state',
+        'risk.kill9': 'force kill',
+        'risk.sqlDrop': 'drop database object',
+        'risk.publish': 'publish package',
+        'risk.docker': 'bulk cleanup',
+      }
+
+      // ---------------------------------------------------------------------
+      // Risk detection: a heuristic over the job's own label text. It never
+      // blocks anything — it only adds a badge so a destructive command standing
+      // in the list is easy to notice.
+      // ---------------------------------------------------------------------
+      const RISK_RULES = [
+        { key: 'risk.rmRecursive', pattern: /\brm\s+(?:-[A-Za-z]*[rR][A-Za-z]*\s+|--recursive\s+)/u },
+        { key: 'risk.sudo', pattern: /\bsudo\b/u },
+        { key: 'risk.mkfs', pattern: /\bmkfs(?:\.[a-z0-9]+)?\b/u },
+        { key: 'risk.dd', pattern: /\bdd\b[^\n]*\bof=\/dev\//u },
+        { key: 'risk.chmod', pattern: /\bchmod\s+(?:-[A-Za-z]+\s+)*0?777\b/u },
+        { key: 'risk.gitForce', pattern: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?\b|\s-f\b)/u },
+        { key: 'risk.gitReset', pattern: /\bgit\s+reset\s+--hard\b/u },
+        { key: 'risk.pipeShell', pattern: /\b(?:curl|wget)\b[^\n|;]*\|\s*(?:sudo\s+)?(?:ba|z|k)?sh\b/u },
+        { key: 'risk.power', pattern: /\b(?:shutdown|reboot|halt|poweroff)\b/u },
+        { key: 'risk.kill9', pattern: /\b(?:kill|pkill|killall)\s+-9\b/u },
+        { key: 'risk.sqlDrop', pattern: /\b(?:DROP|TRUNCATE)\s+(?:TABLE|DATABASE|SCHEMA)\b/iu },
+        { key: 'risk.publish', pattern: /\b(?:npm|pnpm|yarn)\s+publish\b/u },
+        { key: 'risk.docker', pattern: /\b(?:docker|podman)\s+(?:system\s+prune|rm\s+-f)\b/u },
+      ]
+
+      // ---------------------------------------------------------------------
+      // Theme tokens. Every color, radius and shadow comes from the app theme so
+      // both light and dark themes work without a stylesheet.
+      // ---------------------------------------------------------------------
+      const T = {
+        text: 'var(--dsw-alias-label-primary)',
+        secondary: 'var(--dsw-alias-label-secondary)',
+        tertiary: 'var(--dsw-alias-label-tertiary)',
+        caption: 'var(--dsw-alias-label-caption)',
+        onColor: 'var(--dsw-alias-label-on-color)',
+        border: 'var(--dsw-alias-border-l1)',
+        borderStrong: 'var(--dsw-alias-border-l2)',
+        surface: 'var(--dsw-alias-bg-overlay)',
+        menu: 'var(--dsw-specific-menu)',
+        base: 'var(--dsw-alias-bg-base)',
+        hover: 'var(--dsw-alias-interactive-bg-hover)',
+        warn: 'var(--dsw-alias-state-warn-primary)',
+        warnLabel: 'var(--dsw-alias-state-warn-label)',
+        error: 'var(--dsw-alias-state-error-primary)',
+        success: 'var(--dsw-alias-state-success-primary)',
+        idle: 'var(--dsw-alias-state-idle-primary)',
+        fill: 'var(--dsw-alias-fill-l1)',
+        elevation: 'var(--dsw-elevation-prominent)',
+        blur: 'var(--dsw-menu-backdrop-filter)',
+        radiusSm: 'var(--dsw-radius-sm)',
+        radiusMd: 'var(--dsw-radius-md)',
+        radiusLg: 'var(--dsw-radius-lg)',
+        fontCode: 'var(--ds-font-family-code)',
+        fontText: 'var(--dsw-font-family)',
+      }
+
+      /** Primary UI text size, following the app's content font size setting. */
+      const FONT = 'var(--dsh-content-font-size, 14px)'
+      /** Secondary line size: one step under the primary size, never below 12px. */
+      const FONT_SMALL = 'max(12px, calc(var(--dsh-content-font-size, 14px) - 2px))'
+
+      const S = {
+        view: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '10px',
+          height: '100%',
+          minHeight: 0,
+          padding: '14px 18px 18px',
+          boxSizing: 'border-box',
+          fontFamily: T.fontText,
+          color: T.text,
+        },
+        viewHeader: {
+          display: 'flex',
+          alignItems: 'baseline',
+          gap: '8px',
+          flexWrap: 'wrap',
+          flex: '0 0 auto',
+        },
+        viewTitle: { fontSize: FONT, fontWeight: 600 },
+        count: {
+          fontSize: FONT_SMALL,
+          color: T.secondary,
+          fontVariantNumeric: 'tabular-nums',
+        },
+        scope: {
+          fontSize: FONT_SMALL,
+          color: T.caption,
+          padding: '1px 7px',
+          borderRadius: '999px',
+          border: `1px solid ${T.borderStrong}`,
+          background: T.fill,
+        },
+        spacer: { flex: '1 1 auto' },
+        readonly: { fontSize: FONT_SMALL, color: T.caption },
+        list: {
+          listStyle: 'none',
+          margin: 0,
+          padding: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '6px',
+          overflowY: 'auto',
+          minHeight: 0,
+          flex: '1 1 auto',
+        },
+        row: {
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '9px',
+          padding: '8px 10px',
+          borderRadius: T.radiusSm,
+          background: T.fill,
+          border: `1px solid ${T.border}`,
+        },
+        rowMain: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, flex: '1 1 auto' },
+        command: {
+          fontFamily: T.fontCode,
+          fontSize: 'calc(var(--dsh-code-font-size, 11px) + 1px)',
+          lineHeight: '18px',
+          color: T.text,
+          whiteSpace: 'nowrap',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+        },
+        meta: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
+          flexWrap: 'wrap',
+          fontSize: FONT_SMALL,
+          color: T.tertiary,
+          lineHeight: '17px',
+        },
+        metaText: { whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' },
+        kind: {
+          fontFamily: T.fontCode,
+          fontSize: FONT_SMALL,
+          color: T.secondary,
+          padding: '0 5px',
+          borderRadius: '4px',
+          background: T.base,
+          border: `1px solid ${T.borderStrong}`,
+        },
+        dot: { width: '8px', height: '8px', borderRadius: '999px', marginTop: '5px', flex: '0 0 auto' },
+        badge: {
+          fontSize: '11px',
+          lineHeight: '16px',
+          padding: '0 6px',
+          borderRadius: '999px',
+          whiteSpace: 'nowrap',
+          border: '1px solid transparent',
+        },
+        empty: {
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '6px',
+          textAlign: 'center',
+          color: T.secondary,
+          padding: '18px 16px',
+        },
+        emptyFill: { flex: '1 1 auto', minHeight: '160px' },
+        emptyIcon: { color: T.caption, opacity: 0.9, marginBottom: '2px' },
+        emptyTitle: { fontSize: FONT, fontWeight: 500, color: T.secondary },
+        emptyHint: { fontSize: FONT_SMALL, color: T.caption, maxWidth: '42ch' },
+        floatRoot: {
+          position: 'absolute',
+          right: '20px',
+          bottom: '16px',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'flex-end',
+          gap: '8px',
+          zIndex: 1,
+        },
+        fab: {
+          position: 'relative',
+          width: '42px',
+          height: '42px',
+          display: 'grid',
+          placeItems: 'center',
+          padding: 0,
+          borderRadius: '14px',
+          cursor: 'grab',
+          touchAction: 'none',
+          userSelect: 'none',
+          color: T.text,
+          background: T.surface,
+          border: `1px solid ${T.borderStrong}`,
+          boxShadow: T.elevation,
+          backdropFilter: T.blur,
+          transition: 'background 120ms ease, transform 120ms ease',
+        },
+        fabBadge: {
+          position: 'absolute',
+          top: '-5px',
+          right: '-5px',
+          minWidth: '18px',
+          height: '18px',
+          padding: '0 4px',
+          boxSizing: 'border-box',
+          display: 'grid',
+          placeItems: 'center',
+          borderRadius: '999px',
+          background: T.warn,
+          color: T.onColor,
+          border: `2px solid ${T.base}`,
+          fontSize: '11px',
+          fontWeight: 600,
+          fontVariantNumeric: 'tabular-nums',
+        },
+        panel: {
+          width: '400px',
+          maxWidth: 'calc(100vw - 48px)',
+          maxHeight: 'min(60vh, 520px)',
+          display: 'flex',
+          flexDirection: 'column',
+          borderRadius: T.radiusMd,
+          background: T.menu,
+          border: `1px solid ${T.borderStrong}`,
+          boxShadow: T.elevation,
+          backdropFilter: T.blur,
+          overflow: 'hidden',
+          fontFamily: T.fontText,
+          color: T.text,
+        },
+        panelHeader: {
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '8px',
+          padding: '10px 10px 8px 12px',
+          borderBottom: `1px solid ${T.border}`,
+          flex: '0 0 auto',
+        },
+        panelTitleBox: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0, flex: '1 1 auto' },
+        panelTitle: { fontSize: FONT, fontWeight: 600 },
+        panelSub: { fontSize: FONT_SMALL, color: T.caption },
+        iconButton: {
+          flex: '0 0 auto',
+          width: '24px',
+          height: '24px',
+          display: 'grid',
+          placeItems: 'center',
+          padding: 0,
+          border: 'none',
+          borderRadius: T.radiusSm,
+          background: 'transparent',
+          color: T.tertiary,
+          cursor: 'pointer',
+          fontSize: '15px',
+          lineHeight: 1,
+        },
+        panelBody: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '10px',
+          padding: '10px 12px',
+          overflowY: 'auto',
+          minHeight: 0,
+          flex: '1 1 auto',
+        },
+        group: { display: 'flex', flexDirection: 'column', gap: '6px' },
+        groupHeader: { display: 'flex', alignItems: 'baseline', gap: '6px' },
+        groupTitle: {
+          fontSize: FONT_SMALL,
+          fontWeight: 600,
+          color: T.secondary,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        },
+        groupCount: { fontSize: FONT_SMALL, color: T.caption, fontVariantNumeric: 'tabular-nums' },
+        panelFooter: {
+          flex: '0 0 auto',
+          padding: '6px 12px 8px',
+          borderTop: `1px solid ${T.border}`,
+          fontSize: FONT_SMALL,
+          color: T.caption,
+        },
+        context: { fontSize: FONT_SMALL, color: T.caption, padding: '0 0 6px' },
+      }
+
+      // ---------------------------------------------------------------------
+      // Pure helpers
+      // ---------------------------------------------------------------------
+
+      /**
+       * Whether the job is still taking system resources.
+       * @param job - one roster row.
+       * @returns true for running and stopping.
+       */
+      function isLive(job) {
+        return job.status === 'running' || job.status === 'stopping'
+      }
+
+      /**
+       * Status dot color for one job status.
+       * @param status - the registry status.
+       * @returns a CSS color value.
+       */
+      function dotColor(status) {
+        switch (status) {
+          case 'running': return T.success
+          case 'stopping': return T.warn
+          case 'failed': return T.error
+          case 'killed': return T.warn
+          default: return T.idle
+        }
+      }
+
+      /**
+       * Locale key of one job status.
+       * @param status - the registry status.
+       * @returns the dictionary key.
+       */
+      function statusKey(status) {
+        switch (status) {
+          case 'running': return 'status.running'
+          case 'stopping': return 'status.stopping'
+          case 'failed': return 'status.failed'
+          case 'killed': return 'status.killed'
+          default: return 'status.completed'
+        }
+      }
+
+      /**
+       * Collapse a possibly multi-line label into one display line.
+       * @param text - the registry label.
+       * @returns the label with runs of whitespace collapsed.
+       */
+      function oneLine(text) {
+        return String(text ?? '').replace(/\s+/gu, ' ').trim()
+      }
+
+      /**
+       * Local wall clock of one instant.
+       * @param ms - epoch milliseconds.
+       * @returns `HH:MM:SS`, or `MM-DD HH:MM` when the instant is not today.
+       */
+      function formatStart(ms) {
+        const date = new Date(ms)
+        const pad = (value) => String(value).padStart(2, '0')
+        const today = new Date()
+        const sameDay = date.getFullYear() === today.getFullYear()
+          && date.getMonth() === today.getMonth()
+          && date.getDate() === today.getDate()
+        const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+        return sameDay ? `${clock}:${pad(date.getSeconds())}` : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`
+      }
+
+      /**
+       * Human elapsed duration in the active language.
+       * @param ms - elapsed milliseconds.
+       * @param t - namespace translator.
+       * @returns the localized duration.
+       */
+      function formatDuration(ms, t) {
+        const total = Math.max(0, Math.floor(ms / 1000))
+        const hours = Math.floor(total / 3600)
+        const minutes = Math.floor((total % 3600) / 60)
+        const seconds = total % 60
+        if (hours > 0) return t('duration.hours', { hours, minutes })
+        if (minutes > 0) return t('duration.minutes', { minutes, seconds })
+        return t('duration.seconds', { seconds })
+      }
+
+      /**
+       * Clamp one number into an interval; an inverted interval collapses to its
+       * lower end instead of throwing.
+       * @param value - the number to clamp.
+       * @param low - the smallest allowed value.
+       * @param high - the largest allowed value.
+       * @returns the clamped number.
+       */
+      function clamp(value, low, high) {
+        if (high < low) return low
+        return Math.min(Math.max(value, low), high)
+      }
+
+      /**
+       * Keep the floating entry inside the viewport.
+       *
+       * The entry rests against the bottom-right corner (`right: 20px;
+       * bottom: 16px`), so its 42px button must stay inside the viewport edge
+       * gap once the remembered offset is applied.
+       * @param offset - `dx`/`dy` translation of the entry.
+       * @returns the offset pulled back inside the viewport.
+       */
+      function clampFloatingOffset(offset) {
+        const width = typeof window === 'undefined' ? 1024 : window.innerWidth
+        const height = typeof window === 'undefined' ? 768 : window.innerHeight
+        return {
+          dx: clamp(offset.dx, 70 - width, EDGE_GAP + 4),
+          dy: clamp(offset.dy, 66 - height, EDGE_GAP),
+        }
+      }
+
+      /**
+       * Read the remembered floating position; unreadable storage falls back to
+       * the default bottom-right corner.
+       * @returns the stored, viewport-clamped offset.
+       */
+      function readFloatingOffset() {
+        try {
+          const raw = window.localStorage.getItem(FLOATING_OFFSET_KEY)
+          if (raw === null) return { dx: 0, dy: 0 }
+          const parsed = JSON.parse(raw)
+          const dx = Number(parsed?.dx)
+          const dy = Number(parsed?.dy)
+          if (!Number.isFinite(dx) || !Number.isFinite(dy)) return { dx: 0, dy: 0 }
+          return clampFloatingOffset({ dx, dy })
+        } catch {
+          return { dx: 0, dy: 0 }
+        }
+      }
+
+      /**
+       * Remember the floating position for the next page load.
+       * @param offset - the offset to store.
+       */
+      function storeFloatingOffset(offset) {
+        try {
+          window.localStorage.setItem(FLOATING_OFFSET_KEY, JSON.stringify(offset))
+        } catch {
+          // A full or disabled storage only costs the remembered position.
+        }
+      }
+
+      /**
+       * Heuristic risk keys for one job's label text. Only shell-like producers
+       * carry a command line, so other kinds report no risk.
+       * @param job - one roster row.
+       * @returns matched locale keys, in rule order.
+       */
+      function riskKeys(job) {
+        if (job.kind !== 'bash' && job.kind !== 'terminal') return NO_JOBS
+        const text = job.label
+        const keys = []
+        for (const rule of RISK_RULES) {
+          if (rule.pattern.test(text)) keys.push(rule.key)
+        }
+        return keys
+      }
+
+      /**
+       * Live jobs of the given sessions, deduplicated by job id.
+       *
+       * A session roster also carries every unowned job, so the same row can
+       * arrive from several rosters; the first roster that delivered it wins.
+       * `owner` decides the attribution, and a job the registry left unowned is
+       * kept in its own group rather than credited to whichever session happened
+       * to list it first.
+       * @param rows - the client jobs snapshot's per-session rosters.
+       * @param sessionIds - the sessions whose rosters are being mirrored.
+       * @returns one `{ job, sessionId }` entry per live job, oldest first.
+       */
+      function collectLive(rows, sessionIds) {
+        const seen = new Map()
+        for (const sessionId of sessionIds) {
+          const list = rows[sessionId]
+          if (list === undefined) continue
+          for (const job of list) {
+            if (!isLive(job)) continue
+            const key = String(job.id)
+            if (seen.has(key)) continue
+            seen.set(key, { job, sessionId: job.owner === undefined ? '' : String(job.owner) })
+          }
+        }
+        return [...seen.values()].sort((left, right) => left.job.startedAt - right.job.startedAt)
+      }
+
+      /**
+       * Whether one live job deserves a place in the attention list.
+       * @param job - one roster row.
+       * @param now - the current epoch milliseconds.
+       * @returns true for a job past the attention mark or matching a risk rule.
+       */
+      function needsAttention(job, now) {
+        return riskKeys(job).length > 0 || now - job.startedAt >= ATTENTION_MS
+      }
+
+      /**
+       * Order the attention list: high-risk first, then longest-running first.
+       * @param left - one job entry.
+       * @param right - the other job entry.
+       * @returns the comparator result.
+       */
+      function compareAttention(left, right) {
+        const riskDelta = riskKeys(right.job).length - riskKeys(left.job).length
+        if (riskDelta !== 0) return riskDelta
+        return left.job.startedAt - right.job.startedAt
+      }
+
+      /**
+       * Group collected jobs by owning session, oldest session first.
+       * @param items - the output of {@link collectLive}.
+       * @returns one entry per session, in start order.
+       */
+      function groupBySession(items) {
+        const groups = new Map()
+        for (const item of items) {
+          const group = groups.get(item.sessionId)
+          if (group === undefined) groups.set(item.sessionId, { sessionId: item.sessionId, items: [item] })
+          else group.items.push(item)
+        }
+        return [...groups.values()].sort((left, right) => left.items[0].job.startedAt - right.items[0].job.startedAt)
+      }
+
+      /**
+       * Display label of one session.
+       * @param sessionId - the session's id.
+       * @param byId - the session list's summary rows.
+       * @param t - namespace translator.
+       * @returns the session title, or a shortened id when the session is unlisted.
+       */
+      function sessionLabel(sessionId, byId, t) {
+        const summary = byId[sessionId]
+        const title = summary === undefined ? undefined : summary.displayTitle ?? summary.title
+        if (typeof title === 'string' && title.trim() !== '') return title.trim()
+        if (sessionId === undefined || sessionId === '') return t('group.unowned')
+        return t('session.unknown', { id: String(sessionId).slice(0, 8) })
+      }
+
+      /**
+       * A clock sample that only runs while something is visibly moving.
+       * @param active - whether a live row is on screen.
+       * @returns the current epoch milliseconds.
+       */
+      function useTicker(active) {
+        const [now, setNow] = useState(() => Date.now())
+        useEffect(() => {
+          if (!active) return undefined
+          setNow(Date.now())
+          const timer = setInterval(() => { setNow(Date.now()) }, 1_000)
+          return () => { clearInterval(timer) }
+        }, [active])
+        return now
+      }
+
+      /**
+       * Mirror one session's roster while this component is mounted.
+       * @param watchRows - the client job controller's reference-counted watcher.
+       * @param sessionId - the session to mirror.
+       */
+      function useSessionRoster(watchRows, sessionId) {
+        useEffect(() => {
+          if (sessionId === undefined) return undefined
+          return watchRows(sessionId)
+        }, [sessionId, watchRows])
+      }
+
+      // ---------------------------------------------------------------------
+      // Presentational pieces
+      // ---------------------------------------------------------------------
+
+      /**
+       * The monitor glyph: a terminal window with a prompt.
+       * @param props - size and extra style.
+       * @returns the SVG element.
+       */
+      function Glyph({ size = 18, style }) {
+        return h('svg', {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.7,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          style,
+          'aria-hidden': true,
+          focusable: false,
+        },
+          h('rect', { x: 3, y: 4, width: 18, height: 13, rx: 2.5 }),
+          h('path', { d: 'M7 8.6l2.8 2-2.8 2' }),
+          h('path', { d: 'M12.2 12.6h4.6' }),
+          h('path', { d: 'M12 17v3' }),
+          h('path', { d: 'M9 20h6' }),
+        )
+      }
+
+      /**
+       * One small status pill.
+       * @param props - tone, label, and optional title.
+       * @returns the badge element.
+       */
+      function Badge({ tone, label, title }) {
+        const color = tone === 'error' ? T.error : tone === 'warn' ? T.warnLabel : T.secondary
+        return h('span', {
+          style: {
+            ...S.badge,
+            color,
+            borderColor: `color-mix(in srgb, ${color} 40%, transparent)`,
+            background: `color-mix(in srgb, ${color} 12%, transparent)`,
+          },
+          title: title ?? label,
+        }, label)
+      }
+
+      /**
+       * One job row: command, owning session (when asked), start time, elapsed
+       * time, and the long-running / high-risk marks.
+       * @param props - the job, the clock sample, and the translator.
+       * @returns the list item.
+       */
+      function JobRow({ job, now, t, showSession, sessionLabelText }) {
+        const live = isLive(job)
+        const elapsed = (live ? now : (job.finishedAt ?? job.startedAt)) - job.startedAt
+        const duration = formatDuration(elapsed, t)
+        const longRunning = live && elapsed >= LONG_RUNNING_MS
+        const risks = riskKeys(job)
+        const detail = job.progress ?? job.detail
+        return h('li', { style: S.row },
+          h('span', {
+            style: { ...S.dot, background: dotColor(job.status) },
+            title: t(statusKey(job.status)),
+            'aria-hidden': true,
+          }),
+          h('div', { style: S.rowMain },
+            h('div', { style: S.command, title: job.label }, oneLine(job.label)),
+            h('div', { style: S.meta },
+              h('span', { style: S.kind, title: job.kind }, job.kind),
+              showSession && sessionLabelText !== undefined
+                ? h('span', { style: { ...S.metaText, maxWidth: '16ch', overflow: 'hidden', textOverflow: 'ellipsis' }, title: sessionLabelText },
+                  sessionLabelText)
+                : null,
+              h('span', { style: S.metaText }, t('row.started', { time: formatStart(job.startedAt) })),
+              h('span', { style: S.metaText }, t('row.elapsed', { duration })),
+              detail !== undefined ? h('span', { style: S.metaText }, detail) : null,
+              longRunning ? h(Badge, { tone: 'warn', label: t('badge.long') }) : null,
+              risks.length > 0
+                ? h(Badge, {
+                  tone: 'error',
+                  label: `${t('badge.risk')} · ${risks.map((key) => t(key)).join(' / ')}`,
+                  title: risks.map((key) => t(key)).join(' / '),
+                })
+                : null,
+            ),
+          ),
+        )
+      }
+
+      /**
+       * Centered empty or informational state.
+       * @param props - title, hint, and optional layout override.
+       * @returns the state element.
+       */
+      function EmptyState({ title, hint, style }) {
+        return h('div', { style: { ...S.empty, ...style } },
+          h(Glyph, { size: 26, style: S.emptyIcon }),
+          h('div', { style: S.emptyTitle }, title),
+          h('div', { style: S.emptyHint }, hint),
+        )
+      }
+
+      // ---------------------------------------------------------------------
+      // Surface 1: the conversation tab (this session only)
+      // ---------------------------------------------------------------------
+
+      /**
+       * `conversation.view` body: the current session's live background jobs.
+       * @param props - the slot's runtime currency, the jobs hook, and the roster watcher.
+       * @returns the tab body.
+       */
+      function SessionJobsView({ sessionId, focusSessionId, useJobs, watchRows, t }) {
+        const boundSessionId = focusSessionId ?? sessionId
+        useSessionRoster(watchRows, boundSessionId)
+        const jobs = useJobs((state) => state.rows[boundSessionId]) ?? NO_JOBS
+        // The roster also carries jobs owned by no session; this tab is scoped to
+        // the session it belongs to, so those rows stay in the global panel.
+        const live = useMemo(
+          () => jobs
+            .filter((job) => isLive(job) && String(job.owner) === String(boundSessionId))
+            .sort((left, right) => left.startedAt - right.startedAt),
+          [jobs, boundSessionId],
+        )
+        const now = useTicker(live.length > 0)
+        // The attention list follows the clock as well: a job that crosses the
+        // ten-minute mark joins it without any roster change.
+        const attention = useMemo(
+          () => live.filter((job) => needsAttention(job, now)).sort(compareAttention),
+          [live, now],
+        )
+        if (attention.length === 0) {
+          return h('div', { style: S.view },
+            h(EmptyState, {
+              style: S.emptyFill,
+              title: t('view.empty.session.title'),
+              hint: t('view.empty.session.hint'),
+            }),
+            h('div', { style: S.context }, t('view.running', { count: live.length })),
+          )
+        }
+        return h('div', { style: S.view },
+          h('div', { style: S.viewHeader },
+            h('span', { style: S.viewTitle }, t('view.title')),
+            h('span', { style: S.count }, t('view.count', { count: attention.length })),
+            h('span', { style: S.scope }, t('view.scope.session')),
+            h('span', { style: S.spacer }),
+            h('span', { style: S.readonly }, t('view.readonly')),
+          ),
+          h('div', { style: S.context }, t('view.running', { count: live.length })),
+          h('ul', { style: S.list }, attention.map((job) => h(JobRow, { key: String(job.id), job, now, t }))),
+        )
+      }
+
+      // ---------------------------------------------------------------------
+      // Surface 2: the floating global entry (every session)
+      // ---------------------------------------------------------------------
+
+      /**
+       * `shell.overlay` body: a floating button with a live count plus the
+       * aggregated panel across all sessions.
+       *
+       * Every listed session's roster is mirrored while this component lives, so
+       * the aggregate and its count are complete without opening any session.
+       * @param props - the jobs and sessions hooks, the roster watcher, and the translator.
+       * @returns the floating entry.
+       */
+      function FloatingMonitor({ useJobs, useSessions, watchRows, t }) {
+        const [open, setOpen] = useState(false)
+        const [offset, setOffset] = useState(readFloatingOffset)
+        const [dragging, setDragging] = useState(false)
+        const rootRef = useRef(null)
+        const dragRef = useRef(null)
+        const ids = useSessions((state) => state.ids) ?? NO_IDS
+        const byId = useSessions((state) => state.byId) ?? NO_MAP
+        const rows = useJobs((state) => state.rows) ?? NO_MAP
+        const watchedIds = useMemo(() => ids.slice(0, MAX_WATCHED_SESSIONS), [ids])
+        const watchKey = useMemo(() => watchedIds.join('\u0000'), [watchedIds])
+
+        // One reference-counted roster per session; the key re-runs the effect
+        // only when the watched set itself changes.
+        useEffect(() => {
+          const stops = watchedIds.map((id) => watchRows(id))
+          return () => { for (const stop of stops) stop() }
+        }, [watchKey, watchRows])
+
+        const items = useMemo(() => collectLive(rows, watchedIds), [rows, watchedIds])
+        const now = useTicker(open && items.length > 0)
+        const attention = useMemo(
+          () => items.filter(({ job }) => needsAttention(job, now)).sort(compareAttention),
+          [items, now],
+        )
+        const groups = useMemo(() => groupBySession(attention), [attention])
+
+        // Closing on an outside press keeps the overlay out of the way; the
+        // button itself is inside the root, so its own press never re-closes.
+        useEffect(() => {
+          if (!open) return undefined
+          const onPointerDown = (event) => {
+            const root = rootRef.current
+            if (root === null || !root.contains(event.target)) setOpen(false)
+          }
+          const onKeyDown = (event) => {
+            if (event.key === 'Escape' && !event.defaultPrevented) setOpen(false)
+          }
+          document.addEventListener('pointerdown', onPointerDown, true)
+          document.addEventListener('keydown', onKeyDown)
+          return () => {
+            document.removeEventListener('pointerdown', onPointerDown, true)
+            document.removeEventListener('keydown', onKeyDown)
+          }
+        }, [open])
+
+        // Keep a resized window from stranding the entry outside the viewport.
+        useEffect(() => {
+          const onResize = () => { setOffset((value) => clampFloatingOffset(value)) }
+          window.addEventListener('resize', onResize)
+          return () => { window.removeEventListener('resize', onResize) }
+        }, [])
+
+        // The panel opens above the button; close to the top edge it would be cut
+        // off, so slide the whole entry back down until the panel fits.
+        useEffect(() => {
+          if (!open) return undefined
+          const root = rootRef.current
+          if (root === null) return undefined
+          const rect = root.getBoundingClientRect()
+          if (rect.top >= EDGE_GAP) return undefined
+          setOffset((value) => {
+            const next = clampFloatingOffset({ dx: value.dx, dy: value.dy + (EDGE_GAP - rect.top) })
+            return next.dx === value.dx && next.dy === value.dy ? value : next
+          })
+          return undefined
+        }, [open, offset])
+
+        // Dragging: the press may turn into a drag at any moment, so the pointer
+        // is captured on the button and only a press that never travels counts
+        // as a click on pointerup.
+        const onFabPointerDown = (event) => {
+          if (event.button !== 0) return
+          event.currentTarget.setPointerCapture(event.pointerId)
+          dragRef.current = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            baseDx: offset.dx,
+            baseDy: offset.dy,
+            moved: false,
+          }
+          setDragging(true)
+        }
+
+        const onFabPointerMove = (event) => {
+          const drag = dragRef.current
+          if (drag === null || drag.pointerId !== event.pointerId) return
+          const moved = {
+            dx: drag.baseDx + (event.clientX - drag.startX),
+            dy: drag.baseDy + (event.clientY - drag.startY),
+          }
+          if (!drag.moved) {
+            if (Math.hypot(moved.dx - drag.baseDx, moved.dy - drag.baseDy) < DRAG_THRESHOLD) return
+            drag.moved = true
+          }
+          event.preventDefault()
+          setOffset(clampFloatingOffset(moved))
+        }
+
+        const onFabPointerUp = (event) => {
+          const drag = dragRef.current
+          if (drag === null || drag.pointerId !== event.pointerId) return
+          dragRef.current = null
+          setDragging(false)
+          if (drag.moved) {
+            const settled = clampFloatingOffset({
+              dx: drag.baseDx + (event.clientX - drag.startX),
+              dy: drag.baseDy + (event.clientY - drag.startY),
+            })
+            setOffset(settled)
+            storeFloatingOffset(settled)
+            return
+          }
+          // A press that never travelled is the click opening the panel; the
+          // synthesized click event is reserved for keyboard activation.
+          setOpen((value) => !value)
+        }
+
+        const onFabClick = (event) => {
+          // Pointer presses toggle on pointerup so a drag never opens the panel;
+          // keyboard activation still arrives as a click with no press count.
+          if (event.detail !== 0) return
+          setOpen((value) => !value)
+        }
+
+        const countText = t('view.count', { count: attention.length })
+        const panel = open
+          ? h('section', {
+            style: S.panel,
+            role: 'region',
+            'aria-label': t('view.title'),
+          },
+          h('header', { style: S.panelHeader },
+            h('div', { style: S.panelTitleBox },
+              h('div', { style: S.panelTitle }, t('view.title')),
+              h('div', { style: S.panelSub }, t('view.subtitle.global')),
+            ),
+            h('span', { style: S.count }, countText),
+            h('button', {
+              type: 'button',
+              style: S.iconButton,
+              onClick: () => { setOpen(false) },
+              'aria-label': t('view.close'),
+              title: t('view.close'),
+            }, '\u00d7'),
+          ),
+          h('div', { style: S.panelBody },
+            attention.length === 0
+              ? h(React.Fragment, null,
+                h('div', { style: S.context }, t('view.running', { count: items.length })),
+                h(EmptyState, {
+                  title: t('view.empty.global.title'),
+                  hint: t('view.empty.global.hint'),
+                }),
+              )
+              : h(React.Fragment, null,
+                h('div', { style: S.context }, t('view.running', { count: items.length })),
+                groups.map((group) => h('div', { key: group.sessionId, style: S.group },
+                  h('div', { style: S.groupHeader },
+                    h('span', { style: S.groupTitle, title: group.sessionId },
+                      sessionLabel(group.sessionId, byId, t)),
+                    h('span', { style: S.groupCount }, String(group.items.length)),
+                  ),
+                  h('ul', { style: S.list },
+                    group.items.map(({ job }) => h(JobRow, { key: String(job.id), job, now, t }))),
+                )),
+              ),
+          ),
+          h('footer', { style: S.panelFooter }, t('view.readonly')),
+        )
+          : null
+
+        // The remembered offset is a translation of the resting corner, so the
+        // layout (panel above the button) never changes while dragging.
+        const rootStyle = offset.dx === 0 && offset.dy === 0
+          ? S.floatRoot
+          : Object.assign({}, S.floatRoot, { transform: `translate(${offset.dx}px, ${offset.dy}px)` })
+
+        return h('div', { ref: rootRef, style: rootStyle },
+          panel,
+          h('button', {
+            type: 'button',
+            style: dragging ? Object.assign({}, S.fab, { cursor: 'grabbing' }) : S.fab,
+            onClick: onFabClick,
+            onPointerDown: onFabPointerDown,
+            onPointerMove: onFabPointerMove,
+            onPointerUp: onFabPointerUp,
+            onPointerCancel: onFabPointerUp,
+            'aria-expanded': open,
+            'aria-haspopup': 'dialog',
+            'aria-label': t('view.open'),
+            title: attention.length === 0
+              ? `${t('view.title')} · ${t('view.dragHint')}`
+              : `${t('view.title')} · ${countText} · ${t('view.dragHint')}`,
+            'data-empty': attention.length === 0 ? 'true' : 'false',
+          },
+          h(Glyph, { size: 20 }),
+          attention.length === 0
+            ? null
+            : h('span', { style: S.fabBadge }, attention.length > 99 ? '99+' : String(attention.length)),
+          ),
+        )
+      }
+
+      // ---------------------------------------------------------------------
+      // Plugin
+      // ---------------------------------------------------------------------
+      return { NS, ZH, EN, SessionJobsView, FloatingMonitor }
+    })()
+
+    // -----------------------------------------------------------------
     // Dictionaries. The active locale picks one; keys fall back to the key
     // itself when a translation is missing.
     // -----------------------------------------------------------------
@@ -2646,6 +3717,8 @@ window.__ModuleLoader__.load({
       'cred.manualHint': '凭据名称，例如 DS_TOKEN',
       'feature.plot-flow.label': 'plot / flow 图',
       'feature.plot-flow.hint': '对话里的 ```plot 画函数曲线（可缩放拖拽）、```flow 画流程/架构图（自动分层、点击高亮）。',
+      'feature.jobs-monitor.label': '后台任务监控',
+      'feature.jobs-monitor.hint': '对话页签汇总本会话运行中的后台命令；右下角浮动入口汇总所有工作区，可拖动。',
     }
     const EN = {
       'section.label': 'Toolkit',
@@ -2683,6 +3756,8 @@ window.__ModuleLoader__.load({
       'cred.manualHint': 'Reference name, e.g. DS_TOKEN',
       'feature.plot-flow.label': 'plot / flow fences',
       'feature.plot-flow.hint': 'Interactive ```plot function charts (zoom and drag) and ```flow diagrams (auto layered, click to highlight) inside chat.',
+      'feature.jobs-monitor.label': 'Background jobs monitor',
+      'feature.jobs-monitor.hint': 'A conversation tab for this session’s live jobs plus a draggable floating entry that aggregates every workspace.',
     }
 
     // -----------------------------------------------------------------
@@ -2804,11 +3879,69 @@ window.__ModuleLoader__.load({
           disposeFence = null
         }
       }, 'dsh-toolkit: plot and flow fences')
+
+      // background jobs — a conversation tab plus the floating entry.
+      ctx.effect(
+        () => ctx.locale.register(JobsMonitor.NS, { zh: JobsMonitor.ZH, en: JobsMonitor.EN }),
+        'dsh-toolkit: jobs monitor dictionaries',
+      )
+      const jobsT = ctx.locale.bind(JobsMonitor.NS)
+      ctx.effect(() => {
+        let disposeTab = null
+        let disposeFab = null
+        const syncJobs = () => {
+          if (disposeTab) {
+            disposeTab()
+            disposeTab = null
+          }
+          if (disposeFab) {
+            disposeFab()
+            disposeFab = null
+          }
+          if (!isFeatureEnabled('jobs-monitor')) return
+          const jobs = ctx.jobs
+          if (!jobs) return
+          disposeTab = ctx.slots.inject('conversation.view', () =>
+            ctx.slots.register({
+              name: 'conversation.view',
+              id: 'dsh-toolkit/jobs/tab',
+              order: 20,
+              locale: JobsMonitor.NS,
+              label: () => jobsT('tab.label'),
+              inject: (sessionId) => ({
+                focusSessionId: sessionId,
+                watchRows: (id) => jobs.watchRows(id),
+                hooks: { jobs: jobs.state },
+              }),
+            }, JobsMonitor.SessionJobsView),
+          )
+          disposeFab = ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register({
+              name: 'shell.overlay',
+              id: 'dsh-toolkit/jobs/floating',
+              locale: JobsMonitor.NS,
+              inject: () => ({
+                watchRows: (id) => jobs.watchRows(id),
+                hooks: { jobs: jobs.state, sessions: ctx.sessions.list },
+              }),
+            }, JobsMonitor.FloatingMonitor),
+          )
+        }
+        syncJobs()
+        const unsubscribe = subscribeFeatureChanges(syncJobs)
+        return () => {
+          unsubscribe()
+          if (disposeTab) disposeTab()
+          if (disposeFab) disposeFab()
+          disposeTab = null
+          disposeFab = null
+        }
+      }, 'dsh-toolkit: jobs monitor surfaces')
     }
 
     return {
       name: NS,
-      inject: ['slots', 'locale', 'uiWorkspace', 'remote', 'remote.settings', 'remote.credentials'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'remote', 'remote.settings', 'remote.credentials', 'jobs', 'sessions'],
       apply,
     }
   },
