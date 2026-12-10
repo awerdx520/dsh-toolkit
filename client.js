@@ -64,6 +64,12 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.active-sessions.hint',
         defaultEnabled: true,
       },
+      {
+        id: 'credentials',
+        labelKey: 'feature.credentials.label',
+        hintKey: 'feature.credentials.hint',
+        defaultEnabled: true,
+      },
     ]
 
     // -----------------------------------------------------------------
@@ -539,6 +545,230 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------
+    // Surface 3: the credentials page (settings.section, id credentials).
+    // Migrated from the standalone @local/dsh-credentials-settings plugin.
+    // The engine's credentials Remote is deliberately write-only (nothing
+    // returns a secret), so revealing a stored value goes through the
+    // loopback-only route the host half of this pack registers.
+    // -----------------------------------------------------------------
+    const CRED_REVEAL_ROUTE = '/api/credentials-plain/read'
+    const CRED_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+    const CRED_MANUAL_KEY = 'dsh.credentials.manualRefs'
+
+    function credReadManual() {
+      try {
+        const raw = window.localStorage.getItem(CRED_MANUAL_KEY)
+        const list = raw ? JSON.parse(raw) : []
+        return Array.isArray(list) ? list.filter((n) => CRED_NAME_RE.test(String(n))) : []
+      } catch (_) { return [] }
+    }
+    function credWriteManual(list) {
+      try { window.localStorage.setItem(CRED_MANUAL_KEY, JSON.stringify(list)) } catch (_) { /* storage disabled */ }
+    }
+
+    const CRED_INPUT = { padding: '5px 8px', borderRadius: 6, border: '1px solid ' + T.border, fontSize: 13, color: T.text, background: T.base }
+    const CRED_BTN = { padding: '5px 12px', borderRadius: 6, border: '1px solid ' + T.border, background: T.base, cursor: 'pointer', fontSize: 13, color: T.text }
+    const CRED_ICON_BTN = { width: 28, height: 26, border: '1px solid ' + T.border, borderRadius: 6, background: T.base, color: T.success, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, flexShrink: 0 }
+    const CRED_DASH = { color: T.tertiary, fontFamily: 'ui-monospace, monospace', fontSize: 14, width: 12, textAlign: 'center', flexShrink: 0 }
+    const CRED_EYE = { position: 'absolute', right: 3, top: '50%', transform: 'translateY(-50%)', width: 26, height: 24, border: 'none', background: 'transparent', color: T.secondary, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0 }
+
+    function credEyeIcon(open) {
+      return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z' }),
+        h('circle', { cx: 12, cy: 12, r: 3 }),
+        open ? h('line', { x1: 3, y1: 3, x2: 21, y2: 21 }) : null)
+    }
+    function credCheckIcon() {
+      return h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.4, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M20 6L9 17l-5-5' }))
+    }
+    function credCrossIcon() {
+      return h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' },
+        h('path', { d: 'M18 6L6 18M6 6l12 12' }))
+    }
+
+    function credBadge(ok, text, title) {
+      return h('span', {
+        title: title || undefined,
+        style: {
+          display: 'inline-block', flexShrink: 0, fontSize: 11, lineHeight: '18px', padding: '0 7px',
+          minWidth: 48, textAlign: 'center', borderRadius: 999, whiteSpace: 'nowrap',
+          background: ok ? 'color-mix(in srgb, ' + T.success + ' 12%, transparent)' : 'color-mix(in srgb, ' + T.warn + ' 12%, transparent)', color: ok ? T.success : T.warnLabel,
+        },
+      }, text)
+    }
+
+    async function credDiscover(tr, ctxRef) {
+      const out = new Set(credReadManual())
+      try {
+        const resp = await fetch(CRED_REVEAL_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ op: 'list' }),
+        })
+        if (resp.ok) {
+          const data = await resp.json().catch(() => ({}))
+          if (Array.isArray(data.refs)) data.refs.forEach((n) => { if (CRED_NAME_RE.test(String(n))) out.add(String(n)) })
+        }
+      } catch (_) { /* listing is best effort */ }
+      try {
+        const remote = ctxRef && ctxRef.remote
+        const desc = remote && remote.settings ? await remote.settings.describe() : null
+        const text = JSON.stringify(desc || {})
+        const re = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
+        let m
+        while ((m = re.exec(text)) !== null) out.add(m[1])
+      } catch (_) { /* describe is best effort */ }
+      return [...out].sort()
+    }
+
+    function CredentialsPage({ t }) {
+      const tr = typeof t === 'function' ? t : (k) => k
+      const [refs, setRefs] = useState([])
+      const [infos, setInfos] = useState({})
+      const [edits, setEdits] = useState({})
+      const [busy, setBusy] = useState({})
+      const [reveals, setReveals] = useState({})
+      const [hover, setHover] = useState(null)
+      const [revealBusy, setRevealBusy] = useState({})
+      const [msg, setMsg] = useState('')
+      const [manual, setManual] = useState('')
+
+      const describeRefs = useCallback(async (list) => {
+        if (!list.length) { setInfos({}); return }
+        try {
+          const remote = SVC && SVC.remote
+          if (!remote || !remote.credentials) return
+          const res = await remote.credentials.describe(list)
+          const map = (res && res.ok === true && res.value) ? res.value : (res && res.value && !res.configured ? res.value : res)
+          setInfos(map || {})
+        } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
+      }, [tr])
+
+      useEffect(() => {
+        let alive = true
+        ;(async () => {
+          const found = await credDiscover(tr, SVC)
+          if (!alive) return
+          setRefs(found)
+          await describeRefs(found)
+        })()
+        return () => { alive = false }
+      }, [describeRefs, tr])
+
+      const setBusyFor = (ref, v) => setBusy((b) => ({ ...b, [ref]: v }))
+
+      async function save(ref) {
+        const value = edits[ref]
+        if (!value) return
+        setBusyFor(ref, true); setMsg('')
+        try {
+          await SVC.remote.credentials.set(ref, value)
+          setEdits((e) => ({ ...e, [ref]: '' }))
+          await describeRefs(refs)
+          window.setTimeout(() => { describeRefs(refs) }, 900)
+          setMsg(tr('cred.saved') + ': ' + ref)
+        } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
+        finally { setBusyFor(ref, false) }
+      }
+
+      async function remove(ref) {
+        setBusyFor(ref, true); setMsg('')
+        try {
+          await SVC.remote.credentials.unset(ref)
+          await describeRefs(refs)
+          setMsg(tr('cred.removed') + ': ' + ref)
+        } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
+        finally { setBusyFor(ref, false) }
+      }
+
+      async function reveal(ref) {
+        if (reveals[ref] != null) {
+          setReveals((r) => { const next = { ...r }; delete next[ref]; return next })
+          return
+        }
+        setRevealBusy((b) => ({ ...b, [ref]: true }))
+        setMsg('')
+        try {
+          const resp = await fetch(CRED_REVEAL_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ref }),
+          })
+          const data = await resp.json().catch(() => ({}))
+          if (!resp.ok || typeof data.value !== 'string') throw new Error(data.error || tr('cred.revealError'))
+          setReveals((r) => ({ ...r, [ref]: data.value }))
+        } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
+        finally { setRevealBusy((b) => { const next = { ...b }; delete next[ref]; return next }) }
+      }
+
+      function addManual() {
+        const name = manual.trim()
+        if (!CRED_NAME_RE.test(name)) { setMsg(tr('cred.error') + ': ' + tr('cred.badName')); return }
+        if (!refs.includes(name)) {
+          const next = [...refs, name].sort()
+          setRefs(next)
+          const list = credReadManual(); list.push(name); credWriteManual([...new Set(list)])
+          describeRefs(next)
+        }
+        setManual(''); setMsg('')
+      }
+
+      return h('div', { style: { padding: '4px 0', color: T.text } },
+        h('h3', { style: { margin: '0 0 6px' } }, tr('cred.title')),
+        h('p', { style: { margin: '0 0 12px', fontSize: 13, color: T.secondary } }, tr('cred.desc')),
+        msg ? h('div', { style: { marginBottom: 10, fontSize: 13, color: T.warnLabel } }, msg) : null,
+        !refs.length
+          ? h('div', { style: { fontSize: 13, color: T.secondary, padding: '12px 0' } }, tr('cred.empty'))
+          : refs.map((ref) => {
+            const info = infos[ref] || {}
+            const configured = !!info.configured
+            const shown = reveals[ref]
+            const dirty = shown == null && (edits[ref] || '').length > 0
+            const hovering = hover === ref
+            return h('div', {
+              key: ref,
+              onMouseEnter: () => setHover(ref),
+              onMouseLeave: () => setHover(null),
+              style: { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid ' + T.border },
+            },
+              h('span', { style: CRED_DASH }, '-'),
+              h('code', { title: ref, style: { fontSize: 13, minWidth: 120, maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: T.text } }, ref),
+              configured ? credBadge(true, tr('cred.configured'), info.source ? tr('cred.source') + ': ' + info.source : undefined) : credBadge(false, tr('cred.notConfigured')),
+              info.writable === false ? credBadge(false, tr('cred.readonly')) : null,
+              h('div', { style: { position: 'relative', flex: 1, minWidth: 150, display: 'flex' } },
+                h('input', {
+                  type: shown != null ? 'text' : 'password',
+                  readOnly: shown != null,
+                  autoComplete: 'new-password',
+                  value: shown != null ? shown : (edits[ref] || ''),
+                  placeholder: tr('cred.value'),
+                  style: { ...CRED_INPUT, width: '100%', paddingRight: 32, fontFamily: shown != null ? 'ui-monospace, monospace' : undefined },
+                  onChange: (e) => { if (shown != null) return; setEdits((m) => ({ ...m, [ref]: e.target.value })) },
+                  onKeyDown: (e) => { if (e.key === 'Enter' && shown == null) save(ref) },
+                }),
+                h('button', {
+                  title: shown != null ? tr('cred.hide') : tr('cred.show'),
+                  disabled: !!revealBusy[ref] || !configured,
+                  onClick: () => reveal(ref),
+                  style: CRED_EYE,
+                }, revealBusy[ref] ? h('span', { style: { fontSize: 11 } }, '...') : credEyeIcon(shown != null))),
+              h('div', { style: { display: 'flex', gap: 8, flexShrink: 0 } },
+                h('button', { title: tr('cred.save'), disabled: !dirty || !!busy[ref], onClick: () => save(ref), style: { ...CRED_ICON_BTN, opacity: dirty && !busy[ref] ? 1 : 0.4, cursor: dirty && !busy[ref] ? 'pointer' : 'default' } }, busy[ref] ? '...' : credCheckIcon()),
+                h('button', { title: tr('cred.unset'), disabled: !configured || !!busy[ref], onClick: () => remove(ref), style: { ...CRED_ICON_BTN, color: T.warnLabel, visibility: hovering && configured ? 'visible' : 'hidden' } }, credCrossIcon())))
+          }),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 0' } },
+          h('span', { style: CRED_DASH }, '+'),
+          h('input', {
+            value: manual, placeholder: tr('cred.manualHint'),
+            style: { ...CRED_INPUT, flex: 1, minWidth: 150 },
+            onChange: (e) => setManual(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') addManual() },
+          }),
+          h('button', { title: tr('cred.manual'), disabled: !(manual || '').trim(), onClick: addManual, style: { ...CRED_ICON_BTN, opacity: (manual || '').trim() ? 1 : 0.4, cursor: (manual || '').trim() ? 'pointer' : 'default' } }, credCheckIcon())))
+    }
+
+    // -----------------------------------------------------------------
     // Dictionaries. The active locale picks one; keys fall back to the key
     // itself when a translation is missing.
     // -----------------------------------------------------------------
@@ -554,6 +784,28 @@ window.__ModuleLoader__.load({
       'dock.empty': '暂无活动会话',
       'dock.group.unread': '待查看',
       'dock.group.running': '进行中',
+      'feature.credentials.label': '凭据设置',
+      'feature.credentials.hint': '在设置页提供「凭据」页签：列出设置里引用的密钥、查看已存明文、写入与删除。',
+      'cred.nav': '凭据',
+      'cred.title': '凭据',
+      'cred.desc': '管理设置中 ${credential:名称} 引用的密钥值。点输入框内的小眼睛显示或隐藏已保存的值，改动后点行尾的 ✓ 保存。',
+      'cred.value': '新值',
+      'cred.save': '保存',
+      'cred.unset': '删除',
+      'cred.show': '显示',
+      'cred.hide': '隐藏',
+      'cred.revealError': '读取值失败',
+      'cred.configured': '已配置',
+      'cred.notConfigured': '未配置',
+      'cred.source': '来源',
+      'cred.readonly': '只读',
+      'cred.saved': '已保存',
+      'cred.removed': '已删除',
+      'cred.empty': '设置中未发现凭据引用，可在上方添加名称。',
+      'cred.error': '错误',
+      'cred.badName': '只能使用字母、数字、下划线，且以字母或下划线开头。',
+      'cred.manual': '添加引用',
+      'cred.manualHint': '凭据名称，例如 DS_TOKEN',
     }
     const EN = {
       'section.label': 'Toolkit',
@@ -567,6 +819,28 @@ window.__ModuleLoader__.load({
       'dock.empty': 'No active sessions',
       'dock.group.unread': 'To review',
       'dock.group.running': 'Running',
+      'feature.credentials.label': 'Credentials',
+      'feature.credentials.hint': 'Adds a Credentials tab to Settings: list the secret references your settings use, reveal a stored value, write or remove one.',
+      'cred.nav': 'Credentials',
+      'cred.title': 'Credentials',
+      'cred.desc': 'Manage secret values referenced as ${credential:NAME} in settings. Click the eye to reveal a stored value, then save with the check.',
+      'cred.value': 'New value',
+      'cred.save': 'Save',
+      'cred.unset': 'Remove',
+      'cred.show': 'Show',
+      'cred.hide': 'Hide',
+      'cred.revealError': 'Could not read value',
+      'cred.configured': 'configured',
+      'cred.notConfigured': 'not configured',
+      'cred.source': 'Source',
+      'cred.readonly': 'read-only',
+      'cred.saved': 'Saved',
+      'cred.removed': 'Removed',
+      'cred.empty': 'No credential references found in settings. Add a name above.',
+      'cred.error': 'Error',
+      'cred.badName': 'Use letters, digits and underscores, starting with a letter or underscore.',
+      'cred.manual': 'Add reference',
+      'cred.manualHint': 'Reference name, e.g. DS_TOKEN',
     }
 
     // -----------------------------------------------------------------
@@ -575,6 +849,7 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'dsh-toolkit: dictionaries')
       const t = ctx.locale.bind(NS)
+      SVC = ctx
 
       // Settings page: the feature switches.
       ctx.slots.inject('settings.section', () =>
@@ -620,11 +895,43 @@ window.__ModuleLoader__.load({
           disposeDock = null
         }
       }, 'dsh-toolkit: active-sessions dock')
+
+      // Credentials page — migrated from the standalone @local plugin. It takes
+      // over the 'credentials' settings section while its switch is on.
+      ctx.effect(() => {
+        let disposePage = null
+        const syncPage = () => {
+          if (disposePage) {
+            disposePage()
+            disposePage = null
+          }
+          if (!isFeatureEnabled('credentials')) return
+          disposePage = ctx.slots.inject('settings.section', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section',
+                id: 'credentials',
+                order: 25,
+                locale: NS,
+                label: () => t('cred.nav'),
+              },
+              CredentialsPage,
+            ),
+          )
+        }
+        syncPage()
+        const unsubscribe = subscribeFeatureChanges(syncPage)
+        return () => {
+          unsubscribe()
+          if (disposePage) disposePage()
+          disposePage = null
+        }
+      }, 'dsh-toolkit: credentials page')
     }
 
     return {
       name: NS,
-      inject: ['slots', 'locale', 'uiWorkspace'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'remote', 'remote.settings', 'remote.credentials'],
       apply,
     }
   },

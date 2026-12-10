@@ -3,7 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "description": "DSH 功能合集包：一个插件承载多个可独立开关的小功能，减少插件数量。",
-  "keywords": ["dsh", "dsh-plugin", "dsh-bundle", "toolkit"],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "toolkit"
+  ],
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -27,7 +32,15 @@
     },
     "client": {
       "platform": "web",
-      "immediately": true
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
+  },
+  "dependencies": {
+    "js-yaml": "^4.3.3"
   }
 }
