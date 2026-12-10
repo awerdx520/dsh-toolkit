@@ -240,22 +240,44 @@ window.__ModuleLoader__.load({
               },
               h('span', { style: { fontSize: FONT_SMALL, fontWeight: 600 } }, tr('dock.title')),
               h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => setOpen(false),
-                  'aria-label': tr('dock.close'),
-                  style: {
-                    border: 'none',
-                    background: 'transparent',
-                    color: T.secondary,
-                    cursor: 'pointer',
-                    fontSize: 16,
-                    lineHeight: 1,
-                    padding: 2,
+                'span',
+                { style: { display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 } },
+                running.length > 0 &&
+                  h(
+                    'span',
+                    {
+                      title: tr('dock.group.running'),
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        fontSize: 11,
+                        color: T.secondary,
+                        fontFamily: T.fontCode,
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: T.success } }),
+                    `${tr('dock.group.running')} ${running.length}`,
+                  ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => setOpen(false),
+                    'aria-label': tr('dock.close'),
+                    style: {
+                      border: 'none',
+                      background: 'transparent',
+                      color: T.secondary,
+                      cursor: 'pointer',
+                      fontSize: 16,
+                      lineHeight: 1,
+                      padding: 2,
+                    },
                   },
-                },
-                '\u00d7',
+                  '\u00d7',
+                ),
               ),
             ),
             h(
@@ -269,13 +291,10 @@ window.__ModuleLoader__.load({
                   h(SectionTitle, { color: T.warn, text: `${tr('dock.group.unread')} ${unread.length}` }),
                   unread.map((item) => h(SessionRow, { key: item.id, item, dot: T.warn, onOpen: openSessionById, tr })),
                 ),
-              running.length > 0 &&
-                h(
-                  'div',
-                  null,
-                  h(SectionTitle, { color: T.success, text: `${tr('dock.group.running')} ${running.length}` }),
-                  running.map((item) => h(SessionRow, { key: item.id, item, dot: T.success, onOpen: openSessionById, tr })),
-                ),
+              unread.length > 0 &&
+                running.length > 0 &&
+                h('div', { style: { height: 1, background: T.border, margin: '4px 8px 2px' } }),
+              running.map((item) => h(SessionRow, { key: item.id, item, dot: T.success, onOpen: openSessionById, tr })),
             ),
           ),
         h(
