@@ -1072,7 +1072,11 @@ window.__ModuleLoader__.load({
               style: { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid ' + T.border },
             },
               h('span', { style: CRED_DASH }, '-'),
-              h('code', { title: ref, style: { fontSize: 13, minWidth: 120, maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: T.text } }, ref),
+              // Fixed 200px name column: every row's badge/input columns line
+              // up. Long names ellipsize (full name in the tooltip); the
+              // 120px floor only kicks in when the row genuinely runs out of
+              // width (flex-shrink), e.g. a narrow panel.
+              h('code', { title: ref, style: { fontSize: 13, flex: '0 1 200px', minWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: T.text } }, ref),
               // Fixed badge text keeps the row width stable across saves; the
               // source (file / env / .env) moves into the hover tooltip.
               configured ? credBadge(true, tr('cred.configured'), info.source ? tr('cred.source') + ': ' + info.source : undefined) : credBadge(false, tr('cred.notConfigured')),
