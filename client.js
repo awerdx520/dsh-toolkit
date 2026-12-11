@@ -903,7 +903,6 @@ window.__ModuleLoader__.load({
       const [edits, setEdits] = useState({})
       const [busy, setBusy] = useState({})
       const [reveals, setReveals] = useState({})
-      const [hover, setHover] = useState(null)
       const [revealBusy, setRevealBusy] = useState({})
       const [msg, setMsg] = useState('')
       const [manual, setManual] = useState('')
@@ -932,7 +931,9 @@ window.__ModuleLoader__.load({
 
       const setBusyFor = (ref, v) => setBusy((b) => ({ ...b, [ref]: v }))
 
-      async function save(ref) {
+      // One describe after set is enough: the provider commits the write
+      // before the await resolves, so a delayed second poll only flickers.
+      const save = useCallback(async (ref) => {
         const value = edits[ref]
         if (!value) return
         setBusyFor(ref, true); setMsg('')
@@ -940,21 +941,53 @@ window.__ModuleLoader__.load({
           await SVC.remote.credentials.set(ref, value)
           setEdits((e) => ({ ...e, [ref]: '' }))
           await describeRefs(refs)
-          window.setTimeout(() => { describeRefs(refs) }, 900)
           setMsg(tr('cred.saved') + ': ' + ref)
         } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
         finally { setBusyFor(ref, false) }
-      }
+      }, [edits, refs, describeRefs, tr])
 
-      async function remove(ref) {
+      // Delete the stored value, then rebuild the list: a name that still
+      // comes back is one the settings text still references (kept, unconfigured);
+      // one that came only from this page's manual list or the store goes away.
+      const remove = useCallback(async (ref) => {
         setBusyFor(ref, true); setMsg('')
         try {
           await SVC.remote.credentials.unset(ref)
-          await describeRefs(refs)
-          setMsg(tr('cred.removed') + ': ' + ref)
+          credWriteManual(credReadManual().filter((n) => n !== ref))
+          const next = await credDiscover(tr, SVC)
+          setRefs(next)
+          await describeRefs(next)
+          setMsg(next.includes(ref) ? tr('cred.removedReferenced') + ': ' + ref : tr('cred.removed') + ': ' + ref)
         } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
         finally { setBusyFor(ref, false) }
+      }, [describeRefs, tr])
+
+      // Re-read everything on demand: after an edit elsewhere (terminal, a
+      // second window) or whenever the list looks stale.
+      const refreshAll = useCallback(async () => {
+        setMsg('')
+        try {
+          const next = await credDiscover(tr, SVC)
+          setRefs(next)
+          await describeRefs(next)
+        } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
+      }, [describeRefs, tr])
+
+      // Leave the read-only reveal view and start editing in one click/focus —
+      // the input is writable again immediately, so typing just works.
+      function startEdit(ref) {
+        setReveals((r) => { if (r[ref] == null) return r; const next = { ...r }; delete next[ref]; return next })
+        setEdits((m) => (m[ref] ? m : { ...m, [ref]: '' }))
       }
+
+      // The tab lives while Settings is open: re-read when the window regains
+      // focus so values changed elsewhere (terminal, another window) appear
+      // without closing and reopening the tab.
+      useEffect(() => {
+        const onFocus = () => { refreshAll() }
+        window.addEventListener('focus', onFocus)
+        return () => { window.removeEventListener('focus', onFocus) }
+      }, [refreshAll])
 
       async function reveal(ref) {
         if (reveals[ref] != null) {
@@ -989,7 +1022,9 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: { padding: '4px 0', color: T.text } },
-        h('h3', { style: { margin: '0 0 6px' } }, tr('cred.title')),
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, margin: '0 0 6px' } },
+          h('h3', { style: { margin: 0 } }, tr('cred.title')),
+          h('button', { title: tr('cred.refresh'), onClick: refreshAll, style: { ...CRED_BTN, padding: '3px 10px', flexShrink: 0 } }, tr('cred.refresh'))),
         h('p', { style: { margin: '0 0 12px', fontSize: 13, color: T.secondary } }, tr('cred.desc')),
         msg ? h('div', { style: { marginBottom: 10, fontSize: 13, color: T.warnLabel } }, msg) : null,
         !refs.length
@@ -999,11 +1034,8 @@ window.__ModuleLoader__.load({
             const configured = !!info.configured
             const shown = reveals[ref]
             const dirty = shown == null && (edits[ref] || '').length > 0
-            const hovering = hover === ref
             return h('div', {
               key: ref,
-              onMouseEnter: () => setHover(ref),
-              onMouseLeave: () => setHover(null),
               style: { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid ' + T.border },
             },
               h('span', { style: CRED_DASH }, '-'),
@@ -1013,13 +1045,18 @@ window.__ModuleLoader__.load({
               h('div', { style: { position: 'relative', flex: 1, minWidth: 150, display: 'flex' } },
                 h('input', {
                   type: shown != null ? 'text' : 'password',
-                  readOnly: shown != null,
                   autoComplete: 'new-password',
                   value: shown != null ? shown : (edits[ref] || ''),
                   placeholder: tr('cred.value'),
                   style: { ...CRED_INPUT, width: '100%', paddingRight: 32, fontFamily: shown != null ? 'ui-monospace, monospace' : undefined },
-                  onChange: (e) => { if (shown != null) return; setEdits((m) => ({ ...m, [ref]: e.target.value })) },
-                  onKeyDown: (e) => { if (e.key === 'Enter' && shown == null) save(ref) },
+                  onFocus: (e) => { if (shown != null) startEdit(ref) },
+                  onChange: (e) => {
+                    // Typing or pasting while the reveal view is up switches
+                    // straight into editing — no separate "hide first" step.
+                    setReveals((r) => { if (r[ref] == null) return r; const next = { ...r }; delete next[ref]; return next })
+                    setEdits((m) => ({ ...m, [ref]: e.target.value }))
+                  },
+                  onKeyDown: (e) => { if (e.key === 'Enter') save(ref) },
                 }),
                 h('button', {
                   title: shown != null ? tr('cred.hide') : tr('cred.show'),
@@ -1029,7 +1066,7 @@ window.__ModuleLoader__.load({
                 }, revealBusy[ref] ? h('span', { style: { fontSize: 11 } }, '...') : credEyeIcon(shown != null))),
               h('div', { style: { display: 'flex', gap: 8, flexShrink: 0 } },
                 h('button', { title: tr('cred.save'), disabled: !dirty || !!busy[ref], onClick: () => save(ref), style: { ...CRED_ICON_BTN, opacity: dirty && !busy[ref] ? 1 : 0.4, cursor: dirty && !busy[ref] ? 'pointer' : 'default' } }, busy[ref] ? '...' : credCheckIcon()),
-                h('button', { title: tr('cred.unset'), disabled: !configured || !!busy[ref], onClick: () => remove(ref), style: { ...CRED_ICON_BTN, color: T.warnLabel, visibility: hovering && configured ? 'visible' : 'hidden' } }, credCrossIcon())))
+                h('button', { title: tr('cred.unset'), disabled: !configured || !!busy[ref], onClick: () => remove(ref), style: { ...CRED_ICON_BTN, color: T.warnLabel, opacity: configured && !busy[ref] ? 0.7 : 0.3, cursor: configured && !busy[ref] ? 'pointer' : 'default' } }, credCrossIcon())))
           }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 0' } },
           h('span', { style: CRED_DASH }, '+'),
@@ -4678,10 +4715,11 @@ return module.exports;
       'feature.credentials.hint': '在设置页提供「凭据」页签：列出设置里引用的密钥、查看已存明文、写入与删除。',
       'cred.nav': '凭据',
       'cred.title': '凭据',
-      'cred.desc': '管理设置中 ${credential:名称} 引用的密钥值。点输入框内的小眼睛显示或隐藏已保存的值，改动后点行尾的 ✓ 保存。',
+      'cred.desc': '管理设置中 ${credential:名称} 引用的密钥值。点输入框直接编辑，小眼睛查看已存明文，行尾 ✓ 保存、× 删除；改动即时生效，标题旁可手动刷新。',
       'cred.value': '新值',
       'cred.save': '保存',
       'cred.unset': '删除',
+      'cred.refresh': '刷新',
       'cred.show': '显示',
       'cred.hide': '隐藏',
       'cred.revealError': '读取值失败',
@@ -4691,6 +4729,7 @@ return module.exports;
       'cred.readonly': '只读',
       'cred.saved': '已保存',
       'cred.removed': '已删除',
+      'cred.removedReferenced': '已删除（该名称仍被设置引用，故保留在列表中）',
       'cred.empty': '设置中未发现凭据引用，可在上方添加名称。',
       'cred.error': '错误',
       'cred.badName': '只能使用字母、数字、下划线，且以字母或下划线开头。',
@@ -4773,10 +4812,11 @@ return module.exports;
       'feature.credentials.hint': 'Adds a Credentials tab to Settings: list the secret references your settings use, reveal a stored value, write or remove one.',
       'cred.nav': 'Credentials',
       'cred.title': 'Credentials',
-      'cred.desc': 'Manage secret values referenced as ${credential:NAME} in settings. Click the eye to reveal a stored value, then save with the check.',
+      'cred.desc': 'Manage secret values referenced as ${credential:NAME} in settings. Click the input to edit, the eye to reveal the stored value, the check to save and the cross to remove; Refresh re-reads everything.',
       'cred.value': 'New value',
       'cred.save': 'Save',
       'cred.unset': 'Remove',
+      'cred.refresh': 'Refresh',
       'cred.show': 'Show',
       'cred.hide': 'Hide',
       'cred.revealError': 'Could not read value',
@@ -4786,6 +4826,7 @@ return module.exports;
       'cred.readonly': 'read-only',
       'cred.saved': 'Saved',
       'cred.removed': 'Removed',
+      'cred.removedReferenced': 'Removed (the name is still referenced by settings, so it stays listed)',
       'cred.empty': 'No credential references found in settings. Add a name above.',
       'cred.error': 'Error',
       'cred.badName': 'Use letters, digits and underscores, starting with a letter or underscore.',
