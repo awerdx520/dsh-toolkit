@@ -965,7 +965,7 @@ window.__ModuleLoader__.load({
         setBusyFor(ref, true); setMsg('')
         try {
           await SVC.remote.credentials.set(ref, value)
-          setEdits((e) => ({ ...e, [ref]: '' }))
+          setEdits((e) => { const next = { ...e }; delete next[ref]; return next })
           await describeRefs(refs)
           setMsg(tr('cred.saved') + ': ' + ref)
         } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
@@ -1000,10 +1000,14 @@ window.__ModuleLoader__.load({
       }, [describeRefs, tr])
 
       // Leave the read-only reveal view and start editing in one click/focus —
-      // the input is writable again immediately, so typing just works.
+      // but carry the revealed plaintext over as the editor's starting value.
+      // Blanking it here made clicking the field wipe the secret the eye had
+      // just shown, which read as "the password disappears when I click".
       function startEdit(ref) {
-        setReveals((r) => { if (r[ref] == null) return r; const next = { ...r }; delete next[ref]; return next })
-        setEdits((m) => (m[ref] ? m : { ...m, [ref]: '' }))
+        const shownValue = reveals[ref]
+        if (shownValue == null) return
+        setEdits((m) => (m[ref] !== undefined ? m : { ...m, [ref]: shownValue }))
+        setReveals((r) => { const next = { ...r }; delete next[ref]; return next })
       }
 
       // The tab lives while Settings is open: re-read when the window regains
@@ -1066,7 +1070,11 @@ window.__ModuleLoader__.load({
             const info = infos[ref] || {}
             const configured = !!info.configured
             const shown = reveals[ref]
-            const dirty = shown == null && (edits[ref] || '').length > 0
+            // edits[ref] being set means an edit session is open on this row;
+            // keep that value readable on screen, otherwise the secret would
+            // turn back into dots the moment the row entered edit mode.
+            const editing = edits[ref] !== undefined
+            const dirty = shown == null && editing && (edits[ref] || '').length > 0
             return h('div', {
               key: ref,
               style: { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid ' + T.border },
@@ -1083,11 +1091,11 @@ window.__ModuleLoader__.load({
               info.writable === false ? credBadge(false, tr('cred.readonly')) : null,
               h('div', { style: { position: 'relative', flex: 1, minWidth: 150, display: 'flex' } },
                 h('input', {
-                  type: shown != null ? 'text' : 'password',
+                  type: shown != null || editing ? 'text' : 'password',
                   autoComplete: 'new-password',
                   value: shown != null ? shown : (edits[ref] || ''),
                   placeholder: tr('cred.value'),
-                  style: { ...CRED_INPUT, width: '100%', paddingRight: 32, fontFamily: shown != null ? 'ui-monospace, monospace' : undefined },
+                  style: { ...CRED_INPUT, width: '100%', paddingRight: 32, fontFamily: shown != null || editing ? 'ui-monospace, monospace' : undefined },
                   onFocus: (e) => { if (shown != null) startEdit(ref) },
                   onChange: (e) => {
                     // Typing or pasting while the reveal view is up switches
