@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
       fill: 'var(--dsw-alias-fill-l1)',
       warn: 'var(--dsw-alias-state-warn-primary)',
       warnLabel: 'var(--dsw-alias-state-warn-label)',
+      business: 'var(--dsw-alias-state-business-primary)',
       success: 'var(--dsw-alias-state-success-primary)',
       idle: 'var(--dsw-alias-state-idle-primary)',
       elevation: 'var(--dsw-elevation-prominent)',
@@ -216,7 +217,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function SessionRow({ item, dot, onOpen, tr }) {
+    function SessionRow({ item, dot, badge, onOpen, tr }) {
       const [hover, setHover] = useState(false)
       return h(
         'button',
@@ -248,7 +249,16 @@ window.__ModuleLoader__.load({
         h(
           'span',
           { style: { flex: '1 1 auto', minWidth: 0 } },
-          h('span', { style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title),
+          h(
+            'span',
+            { style: { display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 } },
+            h(
+              'span',
+              { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              item.title,
+            ),
+            badge && h('span', { style: { flex: '0 0 auto', fontSize: 10, color: dot } }, badge),
+          ),
           item.where &&
             h(
               'span',
@@ -3033,6 +3043,7 @@ window.__ModuleLoader__.load({
         base: 'var(--dsw-alias-bg-base)',
         hover: 'var(--dsw-alias-interactive-bg-hover)',
         warn: 'var(--dsw-alias-state-warn-primary)',
+        business: 'var(--dsw-alias-state-business-primary)',
         warnLabel: 'var(--dsw-alias-state-warn-label)',
         error: 'var(--dsw-alias-state-error-primary)',
         success: 'var(--dsw-alias-state-success-primary)',
@@ -3903,9 +3914,13 @@ window.__ModuleLoader__.load({
       const enabled = flags ?? { sessions: true, jobs: true }
       const jobsModel = JobsMonitor.useJobsModel({ useJobs, useSessions, watchRows, active: open })
 
-      const { unread, running } = useMemo(() => {
-        const nextUnread = []
+      // Same precedence as the sidebar's own status dot: a pending interaction
+      // outranks live running, and completion is the leftover reminder. Colours
+      // follow the sidebar too (warning / ongoing / done), never the reverse.
+      const { pending, running, done } = useMemo(() => {
+        const nextPending = []
         const nextRunning = []
+        const nextDone = []
         for (const id of ids) {
           const sessionStatus = status.get(id)
           const summary = byId[id]
@@ -3915,10 +3930,11 @@ window.__ModuleLoader__.load({
             title: summary.displayTitle || summary.title || id,
             where: basename(summary.cwd),
           }
-          if (sessionStatus.completionUnread) nextUnread.push(item)
+          if (sessionStatus.pendingInteraction !== undefined) nextPending.push(item)
           else if (sessionStatus.running) nextRunning.push(item)
+          else if (sessionStatus.completionUnread) nextDone.push(item)
         }
-        return { unread: nextUnread, running: nextRunning }
+        return { pending: nextPending, running: nextRunning, done: nextDone }
       }, [ids, byId, status])
 
       // Escape is the only outside gesture that closes the panel: it is meant to
@@ -3941,20 +3957,32 @@ window.__ModuleLoader__.load({
       )
 
       const attention = jobsModel.attention
-      const primaryCount = unread.length > 0 ? unread.length : attention.length
+      const waiting = pending.length + done.length
+      const primaryCount = waiting > 0 ? waiting : attention.length
       const toggleSection = (key) => setCollapsed((value) => ({ ...value, [key]: !value[key] }))
 
       const sessionBody = h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-        unread.length === 0 &&
+        pending.length === 0 &&
           running.length === 0 &&
+          done.length === 0 &&
           h('div', { style: { padding: '10px 4px', fontSize: FONT_SMALL, color: T.tertiary } }, tr('dock.empty')),
-        unread.map((item) => h(SessionRow, { key: item.id, item, dot: T.warn, onOpen: openSessionById, tr })),
-        unread.length > 0 &&
-          running.length > 0 &&
+        pending.map((item) =>
+          h(SessionRow, { key: item.id, item, dot: T.warn, badge: tr('dock.pending'), onOpen: openSessionById, tr }),
+        ),
+        pending.length > 0 &&
+          (running.length > 0 || done.length > 0) &&
           h('div', { style: { height: 1, background: T.border, margin: '4px 2px' } }),
-        running.map((item) => h(SessionRow, { key: item.id, item, dot: T.success, onOpen: openSessionById, tr })),
+        running.map((item) =>
+          h(SessionRow, { key: item.id, item, dot: T.business, badge: tr('dock.running'), onOpen: openSessionById, tr }),
+        ),
+        running.length > 0 &&
+          done.length > 0 &&
+          h('div', { style: { height: 1, background: T.border, margin: '4px 2px' } }),
+        done.map((item) =>
+          h(SessionRow, { key: item.id, item, dot: T.success, badge: tr('dock.done'), onOpen: openSessionById, tr }),
+        ),
       )
 
       return h(
@@ -3980,11 +4008,14 @@ window.__ModuleLoader__.load({
                   },
                 },
                 enabled.sessions &&
-                  running.length > 0 &&
-                  h(DockBadge, { color: T.success, text: `${tr('dock.group.running')} ${running.length}` }),
+                  pending.length > 0 &&
+                  h(DockBadge, { color: T.warn, text: `${tr('dock.pending')} ${pending.length}` }),
                 enabled.sessions &&
-                  unread.length > 0 &&
-                  h(DockBadge, { color: T.warn, text: `${tr('dock.group.unread')} ${unread.length}` }),
+                  running.length > 0 &&
+                  h(DockBadge, { color: T.business, text: `${tr('dock.running')} ${running.length}` }),
+                enabled.sessions &&
+                  done.length > 0 &&
+                  h(DockBadge, { color: T.success, text: `${tr('dock.done')} ${done.length}` }),
                 enabled.jobs &&
                   attention.length > 0 &&
                   h(DockBadge, { color: T.warn, text: jtr('dock.badge', { count: attention.length }) }),
@@ -4009,7 +4040,7 @@ window.__ModuleLoader__.load({
                   DockSection,
                   {
                     title: tr('dock.section.sessions'),
-                    count: unread.length + running.length,
+                    count: pending.length + running.length + done.length,
                     collapsed: collapsed.sessions,
                     onToggle: () => toggleSection('sessions'),
                   },
@@ -4629,6 +4660,9 @@ return module.exports;
       'dock.title': '活动',
       'dock.close': '关闭',
       'dock.empty': '暂无活动会话',
+      'dock.pending': '待处理',
+      'dock.running': '运行中',
+      'dock.done': '已完成',
       'dock.group.unread': '待查看',
       'dock.group.running': '进行中',
       'dock.section.sessions': '活动会话',
@@ -4719,6 +4753,9 @@ return module.exports;
       'dock.title': 'Activity',
       'dock.close': 'Close',
       'dock.empty': 'No active sessions',
+      'dock.pending': 'Needs you',
+      'dock.running': 'Running',
+      'dock.done': 'Done',
       'dock.group.unread': 'To review',
       'dock.group.running': 'Running',
       'dock.section.sessions': 'Active sessions',
