@@ -137,6 +137,12 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.custom-css.hint',
         defaultEnabled: false,
       },
+      {
+        id: 'resize-lock',
+        labelKey: 'feature.resize-lock.label',
+        hintKey: 'feature.resize-lock.hint',
+        defaultEnabled: false,
+      },
     ]
 
     // -----------------------------------------------------------------
@@ -1625,6 +1631,7 @@ window.__ModuleLoader__.load({
     }
     .dsh-pf-canvas:focus { outline: none; }
     .dsh-pf-canvas:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary, #3b82f6); outline-offset: -2px; }
+
     `;
 
     function ensureUiStyles() {
@@ -4709,6 +4716,8 @@ return module.exports;
       'feature.client-diagnostics.hint': '收集页面加载错误与本机状态，一键复制成报告，方便贴给排障的人。',
       'feature.session-export.label': '会话导出',
       'feature.session-export.hint': '在侧栏会话上右键即可把整段会话（含工具调用）存成单文件 Markdown 或 HTML。',
+      'feature.resize-lock.label': '锁定面板宽度',
+      'feature.resize-lock.hint': '会话内容区与侧栏的拖动手柄、以及手柄上的滚轮调宽都失效，免得误拖改布局；设置页或命令面板里开关。',
       'feature.custom-css.label': '自定义样式',
       'feature.custom-css.hint': '注入自己的 CSS，改字体、字号、间距与配色。',
       'patch.title': '补丁脚本',
@@ -4802,6 +4811,8 @@ return module.exports;
       'feature.client-diagnostics.hint': 'Collects page load errors and local state into one copyable report.',
       'feature.session-export.label': 'Session export',
       'feature.session-export.hint': 'Right-click a session in the sidebar to save the whole conversation, tool calls included, as one Markdown or HTML file.',
+      'feature.resize-lock.label': 'Lock panel widths',
+      'feature.resize-lock.hint': 'The conversation and sidebar drag handles go inert, wheel resizing included, so a stray drag cannot change the layout. Toggle it here or from the command palette.',
       'feature.custom-css.label': 'Custom CSS',
       'feature.custom-css.hint': 'Inject your own CSS for fonts, sizes, spacing and colours.',
       'patch.title': 'Patch scripts',
@@ -6039,6 +6050,46 @@ return module.exports;
         }
       }, 'dsh-toolkit: custom css')
 
+      // Resize lock: one html flag plus its own stylesheet turn every layout
+      // handle inert, so the switch (settings page or command palette) takes
+      // effect immediately. The rules live here, not in UI_CSS: that sheet is
+      // injected lazily by the fence renderers.
+      ctx.effect(() => {
+        const STYLE_ID = 'dsh-toolkit-resize-lock-css'
+        const LOCK_CSS = [
+          "html[data-dsh-toolkit-resize-lock] [data-side='left'],",
+          "html[data-dsh-toolkit-resize-lock] [data-side='right'],",
+          "html[data-dsh-toolkit-resize-lock] [data-side='sidebar'],",
+          "html[data-dsh-toolkit-resize-lock] [data-side='rightbar'] {",
+          '  pointer-events: none !important;',
+          '}',
+        ].join('\n')
+        const dropStyle = () => {
+          document.getElementById(STYLE_ID)?.remove()
+        }
+        const sync = () => {
+          const on = isFeatureEnabled('resize-lock')
+          const root = document.documentElement
+          root.toggleAttribute('data-dsh-toolkit-resize-lock', on)
+          if (!on) {
+            dropStyle()
+            return
+          }
+          if (document.getElementById(STYLE_ID)) return
+          const el = document.createElement('style')
+          el.id = STYLE_ID
+          el.textContent = LOCK_CSS
+          ;(document.head || document.body).appendChild(el)
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          document.documentElement.removeAttribute('data-dsh-toolkit-resize-lock')
+          dropStyle()
+        }
+      }, 'dsh-toolkit: resize lock')
+
       // more-diagrams — sequence / tree / ER / Gantt fences (#7).
       ctx.effect(() => {
         let disposers = []
@@ -6056,13 +6107,19 @@ return module.exports;
             gantt: GanttFence,
           }
           for (const [key, component] of Object.entries(diagrams)) {
-            disposers.push(ctx.slots.register({
-              name: 'conversation.chat.markdown.fence',
-              id: 'dsh-toolkit/fence/' + key,
-              key,
-              order: -100,
-              component,
-            }))
+            try {
+              disposers.push(ctx.slots.register({
+                name: 'conversation.chat.markdown.fence',
+                id: 'dsh-toolkit/fence/' + key,
+                key,
+                order: -100,
+                component,
+              }))
+            } catch (error) {
+              // A hot reload can leave the previous fiber registered; the slot
+              // already renders this fence, so skipping it is correct.
+              console.warn('[dsh-toolkit] ' + key + ' fence already registered:', error)
+            }
           }
         }
         const unsubscribe = subscribeFeatureChanges(sync)
