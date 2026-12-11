@@ -844,7 +844,33 @@ window.__ModuleLoader__.load({
     const CRED_BTN = { padding: '5px 12px', borderRadius: 6, border: '1px solid ' + T.border, background: T.base, cursor: 'pointer', fontSize: 13, color: T.text }
     const CRED_ICON_BTN = { width: 28, height: 26, border: '1px solid ' + T.border, borderRadius: 6, background: T.base, color: T.success, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, flexShrink: 0 }
     const CRED_DASH = { color: T.tertiary, fontFamily: 'ui-monospace, monospace', fontSize: 14, width: 12, textAlign: 'center', flexShrink: 0 }
-    const CRED_EYE = { position: 'absolute', right: 3, top: '50%', transform: 'translateY(-50%)', width: 26, height: 24, border: 'none', background: 'transparent', color: T.secondary, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0 }
+    const CRED_EYE = { position: 'absolute', right: 3, top: '50%', transform: 'translateY(-50%)', width: 26, height: 24, border: 'none', background: 'transparent', color: T.secondary, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, borderRadius: 6 }
+
+    // Inline styles cannot express :hover/:active/:focus-visible, so the row
+    // buttons (✓ × 👁 and the header refresh) get a scoped stylesheet instead.
+    // Colours reuse the host alias variables, so light/dark both track the
+    // active theme.
+    const CRED_CSS = [
+      '.dsh-cred-btn { transition: background-color .12s ease, border-color .12s ease, color .12s ease, opacity .12s ease; }',
+      '.dsh-cred-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l2); }',
+      '.dsh-cred-btn:active:not(:disabled) { transform: translateY(0.5px); }',
+      '.dsh-cred-btn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3b82f6); outline-offset: 1px; }',
+      '.dsh-cred-btn-ok:hover:not(:disabled) { color: var(--dsw-alias-state-success-primary); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 40%, transparent); }',
+      // The muted 0.7 resting opacity is decorative only — lift it on hover so
+      // the destructive action reads clearly; the !important is what beats the
+      // inline style that carries the resting value.
+      '.dsh-cred-btn-del:hover:not(:disabled) { color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); opacity: 1 !important; }',
+      '.dsh-cred-btn-del:active:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 22%, transparent); }',
+      '.dsh-cred-btn-eye:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }',
+    ].join('\n')
+    function ensureCredStyles() {
+      if (typeof document === 'undefined' || document.getElementById('dsh-cred-css')) return
+      const el = document.createElement('style')
+      el.id = 'dsh-cred-css'
+      el.textContent = CRED_CSS
+      ;(document.head || document.body).appendChild(el)
+    }
+    ensureCredStyles()
 
     function credEyeIcon(open) {
       return h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
@@ -1032,7 +1058,7 @@ window.__ModuleLoader__.load({
               color: msg.startsWith(tr('cred.error')) ? T.warnLabel : T.success,
             },
           }, msg) : null,
-          h('button', { title: tr('cred.refresh'), onClick: refreshAll, style: { ...CRED_BTN, padding: '3px 10px', flexShrink: 0 } }, tr('cred.refresh'))),
+          h('button', { title: tr('cred.refresh'), onClick: refreshAll, className: 'dsh-cred-btn', style: { ...CRED_BTN, padding: '3px 10px', flexShrink: 0 } }, tr('cred.refresh'))),
         h('p', { style: { margin: '0 0 12px', fontSize: 13, color: T.secondary } }, tr('cred.desc')),
         !refs.length
           ? h('div', { style: { fontSize: 13, color: T.secondary, padding: '12px 0' } }, tr('cred.empty'))
@@ -1072,10 +1098,11 @@ window.__ModuleLoader__.load({
                   disabled: !!revealBusy[ref] || !configured,
                   onClick: () => reveal(ref),
                   style: CRED_EYE,
+                  className: 'dsh-cred-btn dsh-cred-btn-eye',
                 }, revealBusy[ref] ? h('span', { style: { fontSize: 11 } }, '...') : credEyeIcon(shown != null))),
               h('div', { style: { display: 'flex', gap: 8, flexShrink: 0 } },
-                h('button', { title: tr('cred.save'), disabled: !dirty || !!busy[ref], onClick: () => save(ref), style: { ...CRED_ICON_BTN, opacity: dirty && !busy[ref] ? 1 : 0.4, cursor: dirty && !busy[ref] ? 'pointer' : 'default' } }, busy[ref] ? '...' : credCheckIcon()),
-                h('button', { title: tr('cred.unset'), disabled: !configured || !!busy[ref], onClick: () => remove(ref), style: { ...CRED_ICON_BTN, color: T.warnLabel, opacity: configured && !busy[ref] ? 0.7 : 0.3, cursor: configured && !busy[ref] ? 'pointer' : 'default' } }, credCrossIcon())))
+                h('button', { title: tr('cred.save'), disabled: !dirty || !!busy[ref], onClick: () => save(ref), className: 'dsh-cred-btn dsh-cred-btn-ok', style: { ...CRED_ICON_BTN, opacity: dirty && !busy[ref] ? 1 : 0.4, cursor: dirty && !busy[ref] ? 'pointer' : 'default' } }, busy[ref] ? '...' : credCheckIcon()),
+                h('button', { title: tr('cred.unset'), disabled: !configured || !!busy[ref], onClick: () => remove(ref), className: 'dsh-cred-btn dsh-cred-btn-del', style: { ...CRED_ICON_BTN, color: T.warnLabel, opacity: configured && !busy[ref] ? 0.7 : 0.3, cursor: configured && !busy[ref] ? 'pointer' : 'default' } }, credCrossIcon())))
           }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 0' } },
           h('span', { style: CRED_DASH }, '+'),
@@ -1085,7 +1112,7 @@ window.__ModuleLoader__.load({
             onChange: (e) => setManual(e.target.value),
             onKeyDown: (e) => { if (e.key === 'Enter') addManual() },
           }),
-          h('button', { title: tr('cred.manual'), disabled: !(manual || '').trim(), onClick: addManual, style: { ...CRED_ICON_BTN, opacity: (manual || '').trim() ? 1 : 0.4, cursor: (manual || '').trim() ? 'pointer' : 'default' } }, credCheckIcon())))
+          h('button', { title: tr('cred.manual'), disabled: !(manual || '').trim(), onClick: addManual, className: 'dsh-cred-btn dsh-cred-btn-ok', style: { ...CRED_ICON_BTN, opacity: (manual || '').trim() ? 1 : 0.4, cursor: (manual || '').trim() ? 'pointer' : 'default' } }, credCheckIcon())))
     }
 
 
