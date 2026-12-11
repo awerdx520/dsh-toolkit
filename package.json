@@ -1,6 +1,6 @@
 {
   "name": "dsh-toolkit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "DSH 功能合集包：一个插件承载多个可独立开关的小功能，减少插件数量。",
   "keywords": [
