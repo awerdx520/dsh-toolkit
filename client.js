@@ -5823,6 +5823,25 @@ return module.exports;
 
       // Credentials page — migrated from the standalone @local plugin. It takes
       // over the 'credentials' settings section while its switch is on.
+      // Padlock nav glyph for the credentials section. The host renders
+      // 'settings.section.icon' with {only: <section id>} and falls back to
+      // its gear when the id is unregistered, so registering this id swaps
+      // only the credentials row — every other section keeps its glyph.
+      const CredSectionIcon = ({ size, active }) => h('svg', {
+        viewBox: '0 0 24 24',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.8,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      },
+        h('rect', { x: 5, y: 10.5, width: 14, height: 9.5, rx: 2 }),
+        h('path', { d: 'M8 10.5V7a4 4 0 0 1 8 0v3.5' }),
+        h('circle', { cx: 12, cy: 15.2, r: 1.3 }))
+
       ctx.effect(() => {
         let disposePage = null
         const syncPage = () => {
@@ -5831,7 +5850,7 @@ return module.exports;
             disposePage = null
           }
           if (!isFeatureEnabled('credentials')) return
-          disposePage = ctx.slots.inject('settings.section', () =>
+          const offSection = ctx.slots.inject('settings.section', () =>
             ctx.slots.register(
               {
                 name: 'settings.section',
@@ -5843,6 +5862,19 @@ return module.exports;
               CredentialsPage,
             ),
           )
+          const offIcon = ctx.slots.inject('settings.section.icon', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section.icon',
+                id: 'credentials',
+              },
+              CredSectionIcon,
+            ),
+          )
+          disposePage = () => {
+            offSection()
+            offIcon()
+          }
         }
         syncPage()
         const unsubscribe = subscribeFeatureChanges(syncPage)
