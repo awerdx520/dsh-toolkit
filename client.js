@@ -1022,11 +1022,18 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: { padding: '4px 0', color: T.text } },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, margin: '0 0 6px' } },
-          h('h3', { style: { margin: 0 } }, tr('cred.title')),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 6px' } },
+          h('h3', { style: { margin: 0, flexShrink: 0 } }, tr('cred.title')),
+          // Status text lives inside the header row (flex leftover, ellipsised)
+          // so appearing or clearing it never pushes the list up and down.
+          msg ? h('span', {
+            style: {
+              marginLeft: 'auto', fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+              color: msg.startsWith(tr('cred.error')) ? T.warnLabel : T.success,
+            },
+          }, msg) : null,
           h('button', { title: tr('cred.refresh'), onClick: refreshAll, style: { ...CRED_BTN, padding: '3px 10px', flexShrink: 0 } }, tr('cred.refresh'))),
         h('p', { style: { margin: '0 0 12px', fontSize: 13, color: T.secondary } }, tr('cred.desc')),
-        msg ? h('div', { style: { marginBottom: 10, fontSize: 13, color: T.warnLabel } }, msg) : null,
         !refs.length
           ? h('div', { style: { fontSize: 13, color: T.secondary, padding: '12px 0' } }, tr('cred.empty'))
           : refs.map((ref) => {
@@ -1040,6 +1047,8 @@ window.__ModuleLoader__.load({
             },
               h('span', { style: CRED_DASH }, '-'),
               h('code', { title: ref, style: { fontSize: 13, minWidth: 120, maxWidth: 210, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: T.text } }, ref),
+              // Fixed badge text keeps the row width stable across saves; the
+              // source (file / env / .env) moves into the hover tooltip.
               configured ? credBadge(true, tr('cred.configured'), info.source ? tr('cred.source') + ': ' + info.source : undefined) : credBadge(false, tr('cred.notConfigured')),
               info.writable === false ? credBadge(false, tr('cred.readonly')) : null,
               h('div', { style: { position: 'relative', flex: 1, minWidth: 150, display: 'flex' } },
