@@ -8,18 +8,19 @@
 | --- | --- | --- | --- |
 | 活动 | 开 | — | 右下角浮动图标，点开后常驻（再点图标或按 Esc 关闭）。面板分两个可折叠区：**活动会话**列出所有工作区的会话（进行中/待查看，右上角带徽标），**后台命令**汇总所有会话只列长时间运行与高风险的作业；两个功能都关时图标自动消失。 |
 | 凭据设置 | 开 | `@local/dsh-credentials-settings` | 设置页「凭据」节：列出 `.credentials.yaml` 里所有引用名、哪些已配置、查看明文、写入新值、删除。点输入框直接编辑（查看明文后点击输入框即转入编辑），行尾 ✓ 保存、× 删除；标题旁「刷新」重读全部，窗口重新获得焦点时也会自动重读。删除后该名称若仅来自本页或凭据库则整行消失，仍被设置文本引用的保留并提示。查看明文走一条仅回环的路由（`/api/credentials-plain/read`）。 |
-| plot / flow 图 | 开 | `dsh-plot-fence` | 对话里的 ` ```plot `（函数曲线，滚轮缩放 / 拖拽 / hover 读数）与 ` ```flow `（流程与架构图，自动分层、点击高亮上下游、全屏）。 |
+| 图与流程图 | 开 | `dsh-plot-fence` | 对话里的 ` ```plot `（函数曲线，滚轮缩放 / 拖拽 / hover 读数）、` ```flow `（流程与架构图，自动分层、点击高亮上下游、全屏），外加 ` ```sequence `（时序）、` ```tree `（缩进树）、` ```er `（实体关系）、` ```gantt `（甘特）四种纯 HTML/CSS 围栏。一个开关管全部图种。 |
 | 后台任务监控 | 开 | `dsh-jobs-monitor` | 对话页签汇总本会话正在运行的后台命令；所有会话的汇总并入上面的「活动」浮动面板，不再单独浮动。 |
 | 重启 / 热重载 | 开 | `dsh-restart` | 账户菜单里的「重启」「关闭」、侧栏热重启与硬刷新按钮。具体命令与确认框在插件设置（`unit` / `restartMode` / `hotMode` 等）里。 |
 | 命令面板 | 开 | — | `Ctrl`/`⌘`+`K` 打开：搜索会话（含还没打开的）并按关键词切换任意功能开关；`↑`/`↓` 选择，`↵` 执行，`Esc` 关闭。 |
 | 补丁重放 | 开 | — | 设置页「补丁」区列出 `patches/` 下的脚本与修改时间，一键运行，输出就地展示 —— 升级 DSH 后重放本地修复不用再开终端。 |
-| 更多图种 | 开 | — | 新增 ` ```sequence `（时序）、` ```tree `（缩进树）、` ```er `（实体关系）、` ```gantt `（甘特），纯 HTML/CSS 绘制，不依赖画布。 |
 | 代码块工具 | 开 | — | 每个代码块顶部显示语言与行数；超过 24 行的非流式代码可折叠。plot / flow / 图种 / math / diff 这些自身有渲染的块不处理。 |
 | 会话标签 | 开 | — | 侧栏会话上右键「设置会话标签…」：输入文字并选 8 色之一，会话行上显示同色圆点；设置页里统一查看与清除。 |
 | 客户端诊断 | 关 | — | 设置页「诊断」区：URL、UA、功能开关、自定义 CSS 长度、标签数量、最近几条前端错误，一键复制 —— 页面白屏或插件没加载时用来定位。 |
 | 会话导出 | 开 | — | 侧栏会话上右键「导出 Markdown / 导出 HTML」：导出当前会话（含工具调用与结果）。宿主直接读 `~/.dsh/sessions/**/session.v4.jsonl.zstd`，不改动会话。 |
 | 自定义 CSS | 关 | — | 设置页「自定义 CSS」区：注入任意样式（字体、间距、配色），保存即时生效，清空即移除。 |
 | 锁定宽度 | 关 | — | 会话内容区左右两条手柄和侧栏手柄全部失效（拖动、滚轮调宽都拦掉），布局不会被误拖改变；设置页「锁定面板宽度」或 `Ctrl`/`⌘`+`K` 里切换。 |
+| 插件诊断 | 开 | `@ragnoryok1/dsh-plugin-doctor` | 内置「插件」设置页新增「诊断」标签：列出加载失败、声明但未运行（失败更新留下的空壳）、无法从界面管理、已禁用和带版本警告的插件。 |
+| WSL 通知 | 开（WSL 内自动） | `dsh-notify` | 在 WSL 里，回复完成或需要确认时通过 Windows 通知中心提醒（页面关闭也收得到）；设置页底部有发送测试按钮。非 WSL 主机不挂载。 |
 
 每个功能都能在 **设置 → 功能合集** 里单独关闭；关闭后对应的界面立刻消失，不需要卸载插件，也不需要重启。
 
@@ -71,6 +72,8 @@ pnpm add github:awerdx520/dsh-toolkit
 3. 在 `apply(ctx)` 里用 `ctx.slots.inject(...)` 挂载它，并把挂载逻辑包进 `isFeatureEnabled('<id>')` 判断 —— 参考「active-sessions」那一段：`ctx.effect` 里 `sync()` 根据开关状态注册/注销，`subscribeFeatureChanges(sync)` 让设置页的切换立即生效。
 4. 需要宿主侧能力（文件、进程、服务）时，把实现写进 `index.js` 的 host 半，用 `ctx.inject(['webServer'], ...)` 而不是硬声明 `inject: ['webServer']` —— headless profile 没有 webServer，硬依赖会让插件在那里加载失败。
 
+宿主侧功能的完整例子见 `index.js` 的 `applyWslNotify`：`detectWsl()` 判断后建实例、`ctx.effect` 订阅 `session/event`、`ctx.inject(['webServer'])` 只加路由，不在 `inject` 里硬声明。
+
 约定：所有功能共用同一个 `settings.section`（id `dsh-toolkit`），新增功能只加行，不新增设置页。`client.js` 必须保持**单文件**：DSH 的客户端模块加载器只解析已注册模块与裸包名，不支持相对路径的多文件 import。
 
 ## 结构
@@ -78,8 +81,11 @@ pnpm add github:awerdx520/dsh-toolkit
 ```
 package.json      # dsh.bundle → cordis.patch.yml，dsh.client → client.js
 cordis.patch.yml  # 把本包装成一个 Loader 行
-index.js          # Host 半：凭据明文路由 + 重启/热重载路由 + 会话导出与补丁路由
+index.js          # Host 半：凭据明文路由 + 重启/热重载路由 + 会话导出与补丁路由 + WSL 通知
 client.js         # 全部界面功能，免构建：window.__ModuleLoader__.load
+wsl-toast.js      # WSL 通知渠道：经 PowerShell 调 BurntToast / 本地 toast 桥（自 dsh-notify 移植）
+wsl-toast.ps1     # 上面的 PowerShell 发送脚本
+wsl-dbus-bridge.py # 无 BurntToast 时的本地回退（小窗口 + DBus）
 patches/          # 对 DSH 内置包的本地修复（升级后需重放）
 icon.svg          # 插件卡片图标
 ```

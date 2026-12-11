@@ -72,9 +72,9 @@ window.__ModuleLoader__.load({
         defaultEnabled: true,
       },
       {
-        id: 'plot-flow',
-        labelKey: 'feature.plot-flow.label',
-        hintKey: 'feature.plot-flow.hint',
+        id: 'diagrams',
+        labelKey: 'feature.diagrams.label',
+        hintKey: 'feature.diagrams.hint',
         defaultEnabled: true,
       },
       {
@@ -99,12 +99,6 @@ window.__ModuleLoader__.load({
         id: 'patch-runner',
         labelKey: 'feature.patch-runner.label',
         hintKey: 'feature.patch-runner.hint',
-        defaultEnabled: true,
-      },
-      {
-        id: 'more-diagrams',
-        labelKey: 'feature.more-diagrams.label',
-        hintKey: 'feature.more-diagrams.hint',
         defaultEnabled: true,
       },
       {
@@ -143,20 +137,57 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.resize-lock.hint',
         defaultEnabled: false,
       },
+      {
+        id: 'diagnostics',
+        labelKey: 'feature.diagnostics.label',
+        hintKey: 'feature.diagnostics.hint',
+        defaultEnabled: true,
+      },
     ]
 
     // -----------------------------------------------------------------
     // Feature switches: a tiny observable map persisted in localStorage.
     // -----------------------------------------------------------------
+    // Features that used to be separate switches. A merged switch keeps the
+    // user's "off" choice when either predecessor was off; the merged default
+    // applies otherwise. Old keys are dropped so the settings page shows one row.
+    const MERGED_FEATURES = [
+      { id: 'diagrams', previous: ['plot-flow', 'more-diagrams'] },
+    ]
+
     function readEnabled() {
+      let parsed = null
       try {
         const raw = window.localStorage.getItem(STORAGE_KEY)
-        const parsed = raw ? JSON.parse(raw) : null
-        if (parsed && typeof parsed === 'object') return parsed
+        parsed = raw ? JSON.parse(raw) : null
       } catch {
         // A corrupt or blocked store just means "nothing saved yet".
       }
-      return {}
+      if (!parsed || typeof parsed !== 'object') return {}
+      let changed = false
+      for (const { id, previous } of MERGED_FEATURES) {
+        const hasPrevious = previous.some((old) => old in parsed)
+        if (!hasPrevious) continue
+        if (typeof parsed[id] !== 'boolean') {
+          parsed[id] = previous.every((old) => parsed[old] !== false)
+        }
+      }
+      for (const { previous } of MERGED_FEATURES) {
+        for (const old of previous) {
+          if (old in parsed) {
+            delete parsed[old]
+            changed = true
+          }
+        }
+      }
+      if (changed) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed))
+        } catch {
+          // Private mode: the merged state still holds for this page.
+        }
+      }
+      return parsed
     }
 
     let enabledMap = readEnabled()
@@ -278,6 +309,157 @@ window.__ModuleLoader__.load({
     }
 
     // -----------------------------------------------------------------
+    // Plugin diagnostics — migrated from @ragnoryok1/dsh-plugin-doctor. The
+    // inventory comes from the Remote-bridged plugin manager, so the panel
+    // keeps working across harness updates without reading other packages.
+    // -----------------------------------------------------------------
+    function unwrapRemoteResult(result, what) {
+      if (result !== null && typeof result === 'object' && 'ok' in result) {
+        if (result.ok !== true) {
+          const code = result.error && result.error.code ? result.error.code : 'unknown'
+          const message = result.error && result.error.message ? result.error.message : ''
+          throw new Error(`${what} refused: ${code}${message === '' ? '' : ` — ${message}`}`)
+        }
+        return result.value
+      }
+      return result
+    }
+
+    async function diagnosePlugins(ctx, tr) {
+      const findings = []
+      let plugins = 0
+      let rows = 0
+      try {
+        const manager = ctx.remote && ctx.remote.pluginManager
+        if (!manager) throw new Error('remote.pluginManager is not available in this profile')
+        if (typeof manager.listPlugins !== 'function') throw new Error(`pluginManager.listPlugins is missing; available: ${Object.keys(manager).join(', ')}`)
+        const list = unwrapRemoteResult(await manager.listPlugins(), 'pluginManager.listPlugins')
+        const pluginRows = Array.isArray(list) ? list : []
+        plugins = pluginRows.length
+        for (const row of pluginRows) {
+          const name = row.meta && typeof row.meta.title === 'string' ? row.meta.title : row.moduleName || row.entryId || '?'
+          if (row.meta && row.meta.error !== undefined && row.meta.error !== '') {
+            findings.push({ severity: 'error', section: 'doctor.sectionFailed', title: name, detail: String(row.meta.error), hint: tr('doctor.hintFailed') })
+            continue
+          }
+          if (row.readOnlyReason !== undefined) {
+            findings.push({ severity: 'info', section: 'doctor.sectionReadOnly', title: name, detail: `${tr('doctor.phase')}: ${row.readOnlyReason}`, hint: tr('doctor.hintReadOnly') })
+            continue
+          }
+          if (row.enabled === false) findings.push({ severity: 'info', section: 'doctor.sectionDisabled', title: name, detail: `${tr('doctor.moduleLabel')}: ${row.moduleName || '?'}`, hint: tr('doctor.hintDisabled') })
+        }
+        const bundles = unwrapRemoteResult(await manager.listBundles(), 'pluginManager.listBundles')
+        for (const bundle of Array.isArray(bundles) ? bundles : []) {
+          if (bundle.enabled === false) continue
+          for (const row of bundle.rows || []) {
+            rows += 1
+            if (row.entryId !== undefined) continue
+            findings.push({ severity: 'error', section: 'doctor.sectionRowMissing', title: `${row.rowId || '?'} (${bundle.name || '?'})`, detail: `${tr('doctor.moduleLabel')}: ${row.moduleName || '?'}`, hint: tr('doctor.hintRowMissing') })
+          }
+        }
+        const exemptions = unwrapRemoteResult(await manager.listVersionExemptions(), 'pluginManager.listVersionExemptions')
+        for (const warning of (exemptions && exemptions.warnings) || []) findings.push({ severity: 'warn', section: 'doctor.sectionWarnings', title: String(warning), detail: '', hint: tr('doctor.hintWarnings') })
+        return { findings, failure: null, plugins, rows }
+      } catch (error) {
+        return { findings, failure: error instanceof Error ? error.message : String(error), plugins, rows }
+      }
+    }
+
+    const DOCTOR_DOT = { error: '#f87171', warn: '#fbbf24', info: '#94a3b8' }
+
+    function DoctorTab(props) {
+      const tr = props && typeof props.t === 'function' ? props.t : (key) => key
+      const check = props && typeof props.check === 'function' ? props.check : null
+      const [state, setState] = useState(null)
+      const [busy, setBusy] = useState(true)
+      const run = useCallback(() => {
+        setBusy(true)
+        Promise.resolve(check ? check() : { findings: [], failure: null, plugins: 0, rows: 0 }).then((result) => {
+          setState(result)
+          setBusy(false)
+        })
+      }, [check])
+      useEffect(() => {
+        run()
+      }, [run])
+      const children = [
+        h('div', { key: 'header', style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 6 } },
+          h('h3', { style: { fontWeight: 600, fontSize: 14, margin: 0 } }, tr('doctor.title')),
+          h('button', { style: { marginLeft: 'auto', padding: '4px 12px', borderRadius: 6, cursor: 'pointer', border: `1px solid ${T.borderStrong}`, background: 'transparent', color: 'inherit' }, onClick: run, disabled: busy }, busy ? tr('doctor.running') : tr('doctor.run'))),
+        h('p', { key: 'intro', style: { opacity: 0.75, margin: '0 0 12px' } }, tr('doctor.intro')),
+      ]
+      const findings = state ? state.findings : []
+      if (state && state.failure !== null) children.push(h('div', { key: 'failure', style: { color: '#f87171', marginTop: 10 } }, tr('doctor.error', { message: state.failure })))
+      if (state) {
+        children.push(h('div', { key: 'checked', style: { opacity: 0.6, fontSize: 12, marginTop: 8 } }, tr('doctor.checked', { plugins: state.plugins, rows: state.rows })))
+        if (state.plugins === 0 && state.failure === null) children.push(h('div', { key: 'nothing', style: { color: '#f87171', marginTop: 10 } }, tr('doctor.sawNothing')))
+      }
+      if (state && state.failure === null && state.plugins > 0 && findings.every((finding) => finding.severity !== 'error')) children.push(h('div', { key: 'ok', style: { color: '#4ade80', fontWeight: 600, margin: '10px 0' } }, tr('doctor.healthy')))
+      const problems = findings.filter((finding) => finding.severity === 'error').length
+      if (problems > 0) children.push(h('div', { key: 'summary', style: { fontWeight: 600, margin: '10px 0 4px' } }, tr(problems === 1 ? 'doctor.problemCount.one' : 'doctor.problemCount.other', { count: problems })))
+      const sections = []
+      for (const finding of findings) if (sections.indexOf(finding.section) < 0) sections.push(finding.section)
+      for (const section of sections) {
+        const inSection = findings.filter((finding) => finding.section === section)
+        children.push(h('div', { key: `s-${section}`, style: { marginTop: 14, fontWeight: 600 } }, `${tr(section)} (${inSection.length})`))
+        const advice = inSection[0] && inSection[0].hint ? inSection[0].hint : ''
+        if (advice !== '') children.push(h('div', { key: `h-${section}`, style: { opacity: 0.65, marginTop: 2 } }, advice))
+        inSection.forEach((finding, index) => {
+          children.push(h('div', { key: `f-${section}-${index}`, style: { display: 'flex', gap: 8, marginTop: 8, alignItems: 'flex-start' } },
+            h('span', { style: { width: 8, height: 8, borderRadius: 4, marginTop: 6, flex: '0 0 auto', background: DOCTOR_DOT[finding.severity] || DOCTOR_DOT.info } }),
+            h('div', null,
+              h('div', { style: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' } }, finding.title),
+              finding.detail !== '' ? h('div', { style: { opacity: 0.8, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, finding.detail) : null)))
+        })
+      }
+      return h('div', { style: { padding: '4px 0', fontSize: 13, lineHeight: 1.5 } }, children)
+    }
+
+    // -----------------------------------------------------------------
+    // WSL notifications — migrated from local dsh-notify (WSL toast
+    // channel). The host mount is automatic on WSL; this card only reports
+    // the state and offers a one-click test toast.
+    // -----------------------------------------------------------------
+    function NotifySection({ tr }) {
+      const [state, setState] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [result, setResult] = useState('')
+      useEffect(() => {
+        let alive = true
+        fetch(NOTIFY_STATUS_ROUTE, { credentials: 'same-origin' })
+          .then((res) => res.json())
+          .then((data) => {
+            if (alive) setState(data)
+          })
+          .catch(() => {
+            if (alive) setState({ wsl: false, enabled: false })
+          })
+        return () => {
+          alive = false
+        }
+      }, [])
+      const send = () => {
+        setBusy(true)
+        setResult('')
+        fetch(NOTIFY_TEST_ROUTE, { method: 'POST', credentials: 'same-origin' })
+          .then((res) => res.json())
+          .then((data) => setResult(data && data.ok === true ? tr('notify.sent') : data && data.error ? String(data.error) : tr('notify.failed')))
+          .catch(() => setResult(tr('notify.failed')))
+          .finally(() => setBusy(false))
+      }
+      const wsl = Boolean(state && state.wsl)
+      const card = { border: `1px solid ${T.border}`, borderRadius: T.radiusMd, background: T.base, padding: '10px 12px', fontFamily: T.font }
+      return h('div', { style: card },
+        h('div', { style: { fontWeight: 600, marginBottom: 4 } }, tr('notify.title')),
+        h('div', { style: { fontSize: FONT_SMALL, color: T.secondary, lineHeight: 1.6 } }, wsl ? tr('notify.auto') : tr('notify.notWsl')),
+        wsl
+          ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 } },
+              h('button', { onClick: send, disabled: busy, style: { padding: '4px 12px', borderRadius: 6, cursor: 'pointer', border: `1px solid ${T.borderStrong}`, background: 'transparent', color: 'inherit' } }, busy ? tr('notify.testing') : tr('notify.test')),
+              result !== '' ? h('span', { style: { fontSize: FONT_SMALL, color: T.secondary } }, result) : null)
+          : null)
+    }
+
+    // -----------------------------------------------------------------
     // Surface 2: the feature switches (settings.section).
     // -----------------------------------------------------------------
     function ToolkitSettings({ t }) {
@@ -320,6 +502,7 @@ window.__ModuleLoader__.load({
           }),
         ),
         h(ToolkitFeatureSections, { state, tr }),
+        h(NotifySection, { tr }),
         h('div', { style: { fontSize: 11, color: T.caption, fontFamily: T.fontCode } }, tr('settings.storage')),
       )
     }
@@ -331,6 +514,8 @@ window.__ModuleLoader__.load({
     const CUSTOM_CSS_KEY = 'dsh-toolkit.custom-css.v1'
     const CUSTOM_CSS_STYLE_ID = 'dsh-toolkit-custom-css'
     const PATCH_STATUS_ROUTE = '/api/dsh-toolkit/patches/status'
+    const NOTIFY_STATUS_ROUTE = '/api/dsh-toolkit/notify/status'
+    const NOTIFY_TEST_ROUTE = '/api/dsh-toolkit/notify/test'
     const PATCH_RUN_ROUTE = '/api/dsh-toolkit/patches/run'
     const SESSION_EXPORT_ROUTE = '/api/dsh-toolkit/session/export'
     const tagWatchers = new Set()
@@ -966,6 +1151,7 @@ window.__ModuleLoader__.load({
         try {
           await SVC.remote.credentials.set(ref, value)
           setEdits((e) => { const next = { ...e }; delete next[ref]; return next })
+          setReveals((r) => { const next = { ...r }; delete next[ref]; return next })
           await describeRefs(refs)
           setMsg(tr('cred.saved') + ': ' + ref)
         } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
@@ -979,6 +1165,8 @@ window.__ModuleLoader__.load({
         setBusyFor(ref, true); setMsg('')
         try {
           await SVC.remote.credentials.unset(ref)
+          setEdits((e) => { const next = { ...e }; delete next[ref]; return next })
+          setReveals((r) => { const next = { ...r }; delete next[ref]; return next })
           credWriteManual(credReadManual().filter((n) => n !== ref))
           const next = await credDiscover(tr, SVC)
           setRefs(next)
@@ -999,15 +1187,13 @@ window.__ModuleLoader__.load({
         } catch (e) { setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e))) }
       }, [describeRefs, tr])
 
-      // Leave the read-only reveal view and start editing in one click/focus —
-      // but carry the revealed plaintext over as the editor's starting value.
-      // Blanking it here made clicking the field wipe the secret the eye had
-      // just shown, which read as "the password disappears when I click".
+      // Clicking into a revealed field starts an edit session seeded with the
+      // plaintext — but the reveal state itself is kept, so clicking the eye
+      // afterwards still toggles "hide" instead of blindly re-fetching.
       function startEdit(ref) {
         const shownValue = reveals[ref]
         if (shownValue == null) return
         setEdits((m) => (m[ref] !== undefined ? m : { ...m, [ref]: shownValue }))
-        setReveals((r) => { const next = { ...r }; delete next[ref]; return next })
       }
 
       // The tab lives while Settings is open: re-read when the window regains
@@ -1021,7 +1207,17 @@ window.__ModuleLoader__.load({
 
       async function reveal(ref) {
         if (reveals[ref] != null) {
+          const shownValue = reveals[ref]
           setReveals((r) => { const next = { ...r }; delete next[ref]; return next })
+          // "Hide" also ends the edit session the reveal started: the editor
+          // was seeded with exactly this plaintext, so keeping it would leave
+          // the secret on screen (type stays "text") instead of masking it.
+          setEdits((m) => {
+            if (m[ref] === undefined || m[ref] !== shownValue) return m
+            const next = { ...m }
+            delete next[ref]
+            return next
+          })
           return
         }
         setRevealBusy((b) => ({ ...b, [ref]: true }))
@@ -1074,7 +1270,10 @@ window.__ModuleLoader__.load({
             // keep that value readable on screen, otherwise the secret would
             // turn back into dots the moment the row entered edit mode.
             const editing = edits[ref] !== undefined
-            const dirty = shown == null && editing && (edits[ref] || '').length > 0
+            // A save is offered only once the buffer differs from what the eye
+            // shows (or no reveal is up at all), so clicking into the field to
+            // select the plaintext does not light up "save" for an unchanged value.
+            const dirty = editing && (edits[ref] || '').length > 0 && (shown == null || edits[ref] !== shown)
             return h('div', {
               key: ref,
               style: { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid ' + T.border },
@@ -1093,14 +1292,13 @@ window.__ModuleLoader__.load({
                 h('input', {
                   type: shown != null || editing ? 'text' : 'password',
                   autoComplete: 'new-password',
-                  value: shown != null ? shown : (edits[ref] || ''),
+                  value: editing ? (edits[ref] || '') : (shown != null ? shown : ''),
                   placeholder: tr('cred.value'),
                   style: { ...CRED_INPUT, width: '100%', paddingRight: 32, fontFamily: shown != null || editing ? 'ui-monospace, monospace' : undefined },
                   onFocus: (e) => { if (shown != null) startEdit(ref) },
                   onChange: (e) => {
-                    // Typing or pasting while the reveal view is up switches
-                    // straight into editing — no separate "hide first" step.
-                    setReveals((r) => { if (r[ref] == null) return r; const next = { ...r }; delete next[ref]; return next })
+                    // Typing or pasting starts/updates the edit buffer. The
+                    // reveal state stays so the eye can still hide the row.
                     setEdits((m) => ({ ...m, [ref]: e.target.value }))
                   },
                   onKeyDown: (e) => { if (e.key === 'Enter') save(ref) },
@@ -4746,6 +4944,38 @@ return module.exports;
       'section.label': '功能合集',
       'settings.intro': '这里聚合了 dsh-toolkit 承载的小功能。关闭的功能不会出现在界面里，随时可以再打开。',
       'settings.storage': '开关状态保存在本机浏览器（localStorage），不随账号同步。',
+      'feature.diagnostics.label': '插件诊断',
+      'feature.diagnostics.hint': '在「设置 → 插件」里增加一个「诊断」标签页：检查所有插件是否加载成功、有没有失败更新留下的空壳，以及版本警告。',
+      'doctor.tab': '诊断',
+      'doctor.title': '插件诊断',
+      'doctor.intro': '检查运行中的 harness 上每个插件的状态，并说明哪里出了问题。',
+      'doctor.run': '重新检查',
+      'doctor.running': '检查中…',
+      'doctor.healthy': '没有问题：所有插件均已加载且兼容。',
+      'doctor.problemCount.one': '发现 {count} 个问题',
+      'doctor.problemCount.other': '发现 {count} 个问题',
+      'doctor.sectionFailed': '加载失败',
+      'doctor.sectionRowMissing': '已声明但未运行',
+      'doctor.sectionReadOnly': '无法从界面管理',
+      'doctor.sectionDisabled': '已禁用',
+      'doctor.sectionWarnings': '版本警告',
+      'doctor.hintFailed': '插件启动时报告了错误。请看下面的消息；如果其中提到找不到模块，通常说明该包没有安装。',
+      'doctor.hintRowMissing': '包声明了这一行，但没有任何运行中的条目承载它。这正是更新失败后留下的痕迹：重新安装该插件。',
+      'doctor.hintReadOnly': '条目存在，但无法在这里切换，通常是因为它来自配置档自身的配置。',
+      'doctor.hintDisabled': '这是有意关闭的。如果它应当运行，请在插件列表中启用。',
+      'doctor.hintWarnings': '不致命，但值得在下次更新前读一读。',
+      'doctor.phase': '状态',
+      'doctor.moduleLabel': '模块',
+      'doctor.checked': '已检查 {plugins} 个插件、{rows} 条包记录。',
+      'doctor.sawNothing': '检查没有看到任何插件。这很可疑：插件列表现在可能不可用。',
+      'doctor.error': '检查本身失败：{message}',
+      'notify.title': 'WSL 通知',
+      'notify.auto': '已启用（自动）：当前主机是 WSL，回复完成或需要确认时会在后台提醒你，即使页面已关闭。',
+      'notify.notWsl': '当前主机不是 WSL，WSL 通知不可用。',
+      'notify.test': '发送测试通知',
+      'notify.testing': '发送中…',
+      'notify.sent': '已发送，请查看 Windows 通知中心。',
+      'notify.failed': '发送失败。',
       'feature.active-sessions.label': '活动会话',
       'feature.active-sessions.hint': '在右下角显示一个浮动图标：点开可查看所有工作区正在运行的会话，以及已完成但还没打开查看的会话。',
       'dock.label': '活动',
@@ -4783,8 +5013,8 @@ return module.exports;
       'cred.badName': '只能使用字母、数字、下划线，且以字母或下划线开头。',
       'cred.manual': '添加引用',
       'cred.manualHint': '凭据名称，例如 DS_TOKEN',
-      'feature.plot-flow.label': 'plot / flow 图',
-      'feature.plot-flow.hint': '对话里的 ```plot 画函数曲线（可缩放拖拽）、```flow 画流程/架构图（自动分层、点击高亮）。',
+      'feature.diagrams.label': '图与流程图',
+      'feature.diagrams.hint': '对话里的 ```plot 画函数曲线（可缩放拖拽）、```flow 画流程/架构图（自动分层、点击高亮），另有 ```sequence 时序、```tree 树形、```er 实体关系、```gantt 甘特四种围栏。',
       'feature.jobs-monitor.label': '后台任务监控',
       'feature.jobs-monitor.hint': '对话页签汇总本会话运行中的后台命令；右下角浮动入口汇总所有工作区，可拖动。',
       'feature.restart.label': '重启 / 热重载',
@@ -4793,8 +5023,6 @@ return module.exports;
       'feature.command-palette.hint': 'Ctrl/⌘+K 唤出全局搜索：跳转会话、打开设置、开关本插件的功能。',
       'feature.patch-runner.label': '补丁状态与重放',
       'feature.patch-runner.hint': '列出 patches/ 下的脚本，一键运行。DSH 升级会覆盖 node_modules，升级后在这里重打即可。',
-      'feature.more-diagrams.label': '更多图种',
-      'feature.more-diagrams.hint': '在 plot / flow 之外新增 sequence（时序）、tree（树形）、er（实体关系）、gantt（甘特）四种围栏。',
       'feature.code-fences.label': '代码块增强',
       'feature.code-fences.hint': '长代码折叠、语言标签与行数统计，减少聊天记录里的长代码占屏。',
       'feature.session-tags.label': '会话标签',
@@ -4843,6 +5071,38 @@ return module.exports;
       'section.label': 'Toolkit',
       'settings.intro': 'Every small capability packed into dsh-toolkit lives here. A disabled feature disappears from the UI and can be switched back on at any time.',
       'settings.storage': 'Switches are stored in this browser (localStorage) and are not synced across devices.',
+      'feature.diagnostics.label': 'Plugin diagnostics',
+      'feature.diagnostics.hint': 'Adds a Diagnostics tab to the built-in Plugins settings page: it reports plugins that failed to load, bundle rows no live entry carries (the trace of a failed update), and version warnings.',
+      'doctor.tab': 'Diagnostics',
+      'doctor.title': 'Plugin diagnostics',
+      'doctor.intro': 'Checks every plugin against the running harness and explains anything that is not working.',
+      'doctor.run': 'Check again',
+      'doctor.running': 'Checking…',
+      'doctor.healthy': 'No problems found. All plugins are loaded and compatible.',
+      'doctor.problemCount.one': '{count} problem found',
+      'doctor.problemCount.other': '{count} problems found',
+      'doctor.sectionFailed': 'Failed to load',
+      'doctor.sectionRowMissing': 'Declared but not running',
+      'doctor.sectionReadOnly': 'Cannot be managed from the interface',
+      'doctor.sectionDisabled': 'Disabled',
+      'doctor.sectionWarnings': 'Version warnings',
+      'doctor.hintFailed': 'The plugin reported an error while starting. Read the message below; if it mentions a missing module, the package is probably not installed.',
+      'doctor.hintRowMissing': 'The bundle declares this row, but no live entry carries it. This is the shape a failed update leaves behind: reinstall the plugin.',
+      'doctor.hintReadOnly': 'The entry exists but cannot be toggled from here, usually because it comes from the profile configuration itself.',
+      'doctor.hintDisabled': 'Switched off on purpose. Turn it on in the plugin list if it should be running.',
+      'doctor.hintWarnings': 'Not fatal, but worth reading before the next update.',
+      'doctor.phase': 'State',
+      'doctor.moduleLabel': 'Module',
+      'doctor.checked': 'Checked {plugins} plugins and {rows} bundle rows.',
+      'doctor.sawNothing': 'The check saw no plugins at all. That is suspicious: the plugin list may be unavailable right now.',
+      'doctor.error': 'The check itself failed: {message}',
+      'notify.title': 'WSL notifications',
+      'notify.auto': 'Enabled (automatic): this host runs inside WSL, so a finished turn or a pending approval toasts in the background even when the page is closed.',
+      'notify.notWsl': 'This host is not WSL, so WSL notifications are unavailable.',
+      'notify.test': 'Send a test toast',
+      'notify.testing': 'Sending…',
+      'notify.sent': 'Sent — check the Windows notification center.',
+      'notify.failed': 'Sending failed.',
       'feature.active-sessions.label': 'Active sessions',
       'feature.active-sessions.hint': 'A floating icon in the bottom-right corner: open it to see every workspace session that is running now, plus finished sessions you have not opened yet.',
       'dock.label': 'Activity',
@@ -4880,8 +5140,8 @@ return module.exports;
       'cred.badName': 'Use letters, digits and underscores, starting with a letter or underscore.',
       'cred.manual': 'Add reference',
       'cred.manualHint': 'Reference name, e.g. DS_TOKEN',
-      'feature.plot-flow.label': 'plot / flow fences',
-      'feature.plot-flow.hint': 'Interactive ```plot function charts (zoom and drag) and ```flow diagrams (auto layered, click to highlight) inside chat.',
+      'feature.diagrams.label': 'Charts & diagrams',
+      'feature.diagrams.hint': 'Interactive ```plot charts (zoom and drag), ```flow diagrams (auto layered, click to highlight), plus ```sequence, ```tree, ```er and ```gantt fences inside chat.',
       'feature.jobs-monitor.label': 'Background jobs monitor',
       'feature.jobs-monitor.hint': 'A conversation tab for this session’s live jobs plus a draggable floating entry that aggregates every workspace.',
       'feature.restart.label': 'Restart / hot reload',
@@ -4890,8 +5150,6 @@ return module.exports;
       'feature.command-palette.hint': 'Ctrl/⌘+K opens a global search over sessions, settings and this toolkit\'s switches.',
       'feature.patch-runner.label': 'Patch runner',
       'feature.patch-runner.hint': 'Lists the scripts under patches/ and runs one with a click, so a DSH upgrade does not force a terminal trip.',
-      'feature.more-diagrams.label': 'More diagrams',
-      'feature.more-diagrams.hint': 'Adds sequence, tree, er and gantt fences next to plot / flow.',
       'feature.code-fences.label': 'Code block tools',
       'feature.code-fences.hint': 'Collapse long code, show the language tag and line count.',
       'feature.session-tags.label': 'Session tags',
@@ -5924,7 +6182,41 @@ return module.exports;
         }
       }, 'dsh-toolkit: credentials page')
 
-      // plot / flow fences — registered only while their switch is on.
+      // Plugin diagnostics — migrated from @ragnoryok1/dsh-plugin-doctor: a
+      // 「诊断」tab added to the built-in Plugins settings page.
+      ctx.effect(() => {
+        let disposeTab = null
+        const sync = () => {
+          if (disposeTab) {
+            disposeTab()
+            disposeTab = null
+          }
+          if (!isFeatureEnabled('diagnostics')) return
+          disposeTab = ctx.slots.inject('settings.plugins.tab', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.plugins.tab',
+                id: 'dsh-toolkit/diagnostics',
+                order: 20,
+                locale: NS,
+                label: () => t('doctor.tab'),
+                inject: () => ({ t, check: () => diagnosePlugins(ctx, t) }),
+              },
+              DoctorTab,
+            ),
+          )
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (disposeTab) disposeTab()
+          disposeTab = null
+        }
+      }, 'dsh-toolkit: plugin diagnostics')
+
+      // Diagram fences — plot / flow plus the extra kinds (sequence / tree /
+      // ER / Gantt) share one switch and one registration round.
       ctx.effect(() => {
         let disposeFence = null
         const syncFence = () => {
@@ -5932,7 +6224,8 @@ return module.exports;
             disposeFence()
             disposeFence = null
           }
-          if (!isFeatureEnabled('plot-flow')) return
+          if (!isFeatureEnabled('diagrams')) return
+          const offs = []
           const offPlot = ctx.slots.inject('conversation.chat.markdown.fence', () =>
             ctx.slots.register(
               { name: 'conversation.chat.markdown.fence', key: 'plot', id: 'dsh-toolkit/fence/plot' },
@@ -5945,10 +6238,30 @@ return module.exports;
               FlowFence,
             ),
           )
-          disposeFence = () => {
-            if (typeof offPlot === 'function') offPlot()
-            if (typeof offFlow === 'function') offFlow()
+          if (typeof offPlot === 'function') offs.push(offPlot)
+          if (typeof offFlow === 'function') offs.push(offFlow)
+          const extras = {
+            sequence: SequenceFence,
+            tree: TreeFence,
+            er: ErFence,
+            gantt: GanttFence,
           }
+          for (const [key, component] of Object.entries(extras)) {
+            try {
+              offs.push(ctx.slots.register({
+                name: 'conversation.chat.markdown.fence',
+                id: 'dsh-toolkit/fence/' + key,
+                key,
+                order: -100,
+                component,
+              }))
+            } catch (error) {
+              // A hot reload can leave the previous fiber registered; the slot
+              // already renders this fence, so skipping it is correct.
+              console.warn('[dsh-toolkit] ' + key + ' fence already registered:', error)
+            }
+          }
+          disposeFence = () => { for (const off of offs) off() }
         }
         syncFence()
         const unsubscribe = subscribeFeatureChanges(syncFence)
@@ -5957,7 +6270,7 @@ return module.exports;
           if (disposeFence) disposeFence()
           disposeFence = null
         }
-      }, 'dsh-toolkit: plot and flow fences')
+      }, 'dsh-toolkit: diagram fences')
 
       // background jobs — the conversation tab. The global view lives in the
       // merged dock above.
@@ -6211,45 +6524,6 @@ return module.exports;
         }
       }, 'dsh-toolkit: resize lock')
 
-      // more-diagrams — sequence / tree / ER / Gantt fences (#7).
-      ctx.effect(() => {
-        let disposers = []
-        const sync = () => {
-          const on = isFeatureEnabled('more-diagrams')
-          if (!on) {
-            for (const dispose of disposers.splice(0)) dispose()
-            return
-          }
-          if (disposers.length > 0) return
-          const diagrams = {
-            sequence: SequenceFence,
-            tree: TreeFence,
-            er: ErFence,
-            gantt: GanttFence,
-          }
-          for (const [key, component] of Object.entries(diagrams)) {
-            try {
-              disposers.push(ctx.slots.register({
-                name: 'conversation.chat.markdown.fence',
-                id: 'dsh-toolkit/fence/' + key,
-                key,
-                order: -100,
-                component,
-              }))
-            } catch (error) {
-              // A hot reload can leave the previous fiber registered; the slot
-              // already renders this fence, so skipping it is correct.
-              console.warn('[dsh-toolkit] ' + key + ' fence already registered:', error)
-            }
-          }
-        }
-        const unsubscribe = subscribeFeatureChanges(sync)
-        sync()
-        return () => {
-          unsubscribe()
-          for (const dispose of disposers.splice(0)) dispose()
-        }
-      })
       // restart / stop / hot reload — the client half mounts its own DOM.
       ctx.effect(() => {
         let dispose = null

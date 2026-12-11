@@ -19,8 +19,11 @@ import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib'
 import Schema from '@deepseek-ai/schemastery'
+import { createWslToast, detectWsl, normalizeWslToast } from './wsl-toast.js'
 
 const CREDENTIALS_ROUTE = '/api/credentials-plain/read'
+const NOTIFY_STATUS_ROUTE = '/api/dsh-toolkit/notify/status'
+const NOTIFY_TEST_ROUTE = '/api/dsh-toolkit/notify/test'
 const CREDENTIAL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 /** Signed browser-session record key created by dsh-client-connection. */
@@ -564,6 +567,110 @@ function applyToolkitRoutes(webCtx, secure) {
   }, 'dsh-toolkit: routes')
 }
 
+// ---------------------------------------------------------------------------
+// WSL notifications — migrated from local dsh-notify (WSL toast channel).
+//
+// The host runs inside WSL, where no native notification surface exists: the
+// page's browser notifications stop with the tab. This mount subscribes to the
+// session event feed directly and turns a finished turn or a pending approval
+// into a Windows toast through the bundled bridge (notify-send daemon, with
+// PowerShell WinRT interop as the fallback). It is auto-enabled only when the
+// host really is WSL; every other platform simply gets no mount and a status
+// route that says so.
+// ---------------------------------------------------------------------------
+function applyWslNotify(ctx) {
+  const wsl = detectWsl()
+  const toast = wsl ? createWslToast({ config: normalizeWslToast(undefined), logger: ctx.logger }) : null
+  const lastTurnAt = new Map()
+  const seenApprovals = new Set()
+  const TURN_THROTTLE_MS = 15000
+  const APPROVAL_CACHE_LIMIT = 500
+  const sessionTitle = (session) => {
+    const header = session && session.header
+    const title = header && typeof header.title === 'string' ? header.title.trim() : ''
+    return title.length > 0 ? title : 'DSH'
+  }
+  const reasonKind = (reason) => {
+    if (typeof reason === 'string') return reason
+    if (reason && typeof reason === 'object' && typeof reason.kind === 'string') return reason.kind
+    return ''
+  }
+
+  if (toast) {
+    ctx.effect(() => {
+      const off = ctx.on('session/event', (session, event) => {
+        try {
+          const type = event && event.type
+          if (type === 'approval/asked') {
+            const id = event.data && event.data.id !== undefined ? String(event.data.id) : ''
+            if (id.length > 0) {
+              if (seenApprovals.has(id)) return
+              seenApprovals.add(id)
+              if (seenApprovals.size > APPROVAL_CACHE_LIMIT) seenApprovals.delete(seenApprovals.values().next().value)
+            }
+            const tool = event.data && typeof event.data.toolName === 'string' && event.data.toolName.length > 0 ? event.data.toolName : '工具'
+            const raw = event.data && typeof event.data.reason === 'string' ? event.data.reason.trim() : ''
+            const reason = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw
+            void toast.send({
+              title: `需要确认 · ${sessionTitle(session)}`,
+              body: reason.length > 0 ? `${tool} · ${reason}` : tool,
+              type: 'warning',
+            })
+            return
+          }
+          if (type !== 'turn/end') return
+          const header = session && session.header
+          const sessionId = header && typeof header.id === 'string' ? header.id : 'unknown'
+          const kind = reasonKind(event.data && event.data.reason)
+          const now = Date.now()
+          // Only a normal finish is throttled: an aborted or failed turn is
+          // exactly the alert worth interrupting for.
+          if ((kind === '' || kind === 'completed') && now - (lastTurnAt.get(sessionId) || 0) < TURN_THROTTLE_MS) return
+          lastTurnAt.set(sessionId, now)
+          void toast.send({
+            title: kind === '' || kind === 'completed' ? '回复完成' : `回复中断（${kind}）`,
+            body: sessionTitle(session),
+            type: 'info',
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-toolkit: 通知事件处理失败: ${error && error.message ? error.message : error}`)
+        }
+      })
+      return () => {
+        if (typeof off === 'function') off()
+      }
+    }, 'dsh-toolkit: WSL 通知订阅')
+    ctx.effect(() => () => toast.dispose(), 'dsh-toolkit: WSL 通知清理')
+  }
+
+  ctx.inject(['webServer'], (inner) => {
+    inner.effect(() =>
+      inner.webServer.register({
+        kind: 'exact',
+        path: NOTIFY_STATUS_ROUTE,
+        handler: (req, res) => {
+          if (req.method !== 'GET' && req.method !== 'HEAD') return toolkitSend(res, 405, { error: 'method not allowed' })
+          toolkitSend(res, 200, { wsl, enabled: toast !== null, probe: toast ? toast.probe() : null })
+        },
+      }),
+    )
+    inner.effect(() =>
+      inner.webServer.register({
+        kind: 'exact',
+        path: NOTIFY_TEST_ROUTE,
+        handler: (req, res) => {
+          if (req.method !== 'POST') return toolkitSend(res, 405, { error: 'method not allowed' })
+          if (!toast) return toolkitSend(res, 409, { ok: false, error: '该主机不在 WSL 中，未挂载 WSL 通知' })
+          void toast.send({ title: 'DSH 通知测试', body: '来自 dsh-toolkit 的 WSL 通知', type: 'info' }).then(
+            (result) => toolkitSend(res, 200, { ok: result.ok === true, result }),
+            (error) => toolkitSend(res, 500, { ok: false, error: String((error && error.message) || error) }),
+          )
+        },
+      }),
+    )
+  })
+}
+
 /** Restart routes, mounted only when a web server exists in this profile. */
 function applyRestart(outer, config) {
   outer.inject(['webServer'], (ctx) => applyRestartRoutes(ctx, config))
@@ -857,6 +964,7 @@ export function apply(ctx, config) {
     )
   })
   applyRestart(ctx, config)
+  applyWslNotify(ctx)
   ctx.inject(['webServer'], (inner) => {
     applyToolkitRoutes(inner, inner.webServer?.protocol === 'https:')
   })
