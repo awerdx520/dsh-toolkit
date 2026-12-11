@@ -88,6 +88,54 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.restart.hint',
         defaultEnabled: true,
       },
+      {
+        id: 'command-palette',
+        labelKey: 'feature.command-palette.label',
+        hintKey: 'feature.command-palette.hint',
+        defaultEnabled: true,
+      },
+      {
+        id: 'patch-runner',
+        labelKey: 'feature.patch-runner.label',
+        hintKey: 'feature.patch-runner.hint',
+        defaultEnabled: true,
+      },
+      {
+        id: 'more-diagrams',
+        labelKey: 'feature.more-diagrams.label',
+        hintKey: 'feature.more-diagrams.hint',
+        defaultEnabled: true,
+      },
+      {
+        id: 'code-fences',
+        labelKey: 'feature.code-fences.label',
+        hintKey: 'feature.code-fences.hint',
+        defaultEnabled: true,
+      },
+      {
+        id: 'session-tags',
+        labelKey: 'feature.session-tags.label',
+        hintKey: 'feature.session-tags.hint',
+        defaultEnabled: true,
+      },
+      {
+        id: 'client-diagnostics',
+        labelKey: 'feature.client-diagnostics.label',
+        hintKey: 'feature.client-diagnostics.hint',
+        defaultEnabled: false,
+      },
+      {
+        id: 'session-export',
+        labelKey: 'feature.session-export.label',
+        hintKey: 'feature.session-export.hint',
+        defaultEnabled: true,
+      },
+      {
+        id: 'custom-css',
+        labelKey: 'feature.custom-css.label',
+        hintKey: 'feature.custom-css.hint',
+        defaultEnabled: false,
+      },
     ]
 
     // -----------------------------------------------------------------
@@ -255,8 +303,434 @@ window.__ModuleLoader__.load({
             )
           }),
         ),
+        h(ToolkitFeatureSections, { state, tr }),
         h('div', { style: { fontSize: 11, color: T.caption, fontFamily: T.fontCode } }, tr('settings.storage')),
       )
+    }
+
+    // -----------------------------------------------------------------
+    // Shared stores for the feature sections (session tags, custom CSS).
+    // -----------------------------------------------------------------
+    const TAGS_KEY = 'dsh-toolkit.session-tags.v1'
+    const CUSTOM_CSS_KEY = 'dsh-toolkit.custom-css.v1'
+    const CUSTOM_CSS_STYLE_ID = 'dsh-toolkit-custom-css'
+    const PATCH_STATUS_ROUTE = '/api/dsh-toolkit/patches/status'
+    const PATCH_RUN_ROUTE = '/api/dsh-toolkit/patches/run'
+    const SESSION_EXPORT_ROUTE = '/api/dsh-toolkit/session/export'
+    const tagWatchers = new Set()
+
+    function readStore(key, fallback) {
+      try {
+        const raw = window.localStorage.getItem(key)
+        return raw ? JSON.parse(raw) : fallback
+      } catch {
+        return fallback
+      }
+    }
+
+    function writeStore(key, value) {
+      try {
+        window.localStorage.setItem(key, JSON.stringify(value))
+      } catch {
+        /* quota / private mode: the UI keeps its in-memory value */
+      }
+    }
+
+    function readSessionTags() {
+      const raw = readStore(TAGS_KEY, {})
+      return raw && typeof raw === 'object' ? raw : {}
+    }
+
+    function writeSessionTags(next) {
+      writeStore(TAGS_KEY, next)
+      for (const watcher of tagWatchers) {
+        try {
+          watcher()
+        } catch {
+          /* one dead watcher must not block the writer */
+        }
+      }
+    }
+
+    function subscribeSessionTags(watcher) {
+      tagWatchers.add(watcher)
+      return () => tagWatchers.delete(watcher)
+    }
+
+    const TAG_COLORS = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#14b8a6', '#ec4899', '#6b7280']
+
+    function applyCustomCss(css) {
+      if (typeof document === 'undefined') return
+      const existing = document.getElementById(CUSTOM_CSS_STYLE_ID)
+      if (!css) {
+        if (existing) existing.remove()
+        return
+      }
+      const node = existing || document.createElement('style')
+      if (!existing) {
+        node.id = CUSTOM_CSS_STYLE_ID
+        document.head.appendChild(node)
+      }
+      node.textContent = css
+    }
+
+    function readCustomCss() {
+      const value = readStore(CUSTOM_CSS_KEY, '')
+      return typeof value === 'string' ? value : ''
+    }
+
+    // Client-side errors worth showing on the diagnostics page.
+    const clientErrors = []
+    function recordClientError(entry) {
+      clientErrors.push(entry)
+      if (clientErrors.length > 50) clientErrors.shift()
+    }
+
+    function SectionCard({ title, hint, children, extra }) {
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            border: `1px solid ${T.border}`,
+            borderRadius: T.radiusMd,
+            background: T.base,
+            padding: '14px 16px',
+          },
+        },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('div', { style: { flex: '1 1 auto', fontSize: FONT_SMALL, fontWeight: 600, color: T.text } }, title),
+          extra || null,
+        ),
+        hint ? h('div', { style: { fontSize: 11, color: T.tertiary, lineHeight: 1.55 } }, hint) : null,
+        children,
+      )
+    }
+
+    function SmallButton({ label, onClick, disabled, primary, title }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          title,
+          disabled: Boolean(disabled),
+          onClick,
+          style: {
+            appearance: 'none',
+            border: `1px solid ${T.border}`,
+            background: primary ? T.accent || '#3b82f6' : T.surface,
+            color: primary ? '#ffffff' : T.text,
+            borderRadius: 7,
+            padding: '5px 12px',
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: disabled ? 'not-allowed' : 'pointer',
+            opacity: disabled ? 0.55 : 1,
+            whiteSpace: 'nowrap',
+          },
+        },
+        label,
+      )
+    }
+
+    function MonoBlock({ text, maxHeight }) {
+      return h(
+        'pre',
+        {
+          style: {
+            margin: 0,
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: T.surface,
+            color: T.secondary,
+            fontFamily: T.fontCode,
+            fontSize: 11,
+            lineHeight: 1.55,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            maxHeight: maxHeight || 220,
+            overflow: 'auto',
+          },
+        },
+        text,
+      )
+    }
+
+    // -----------------------------------------------------------------
+    // Surface 4: sections under the feature switches.
+    // -----------------------------------------------------------------
+    function ToolkitFeatureSections({ state, tr }) {
+      const isOn = (id) => {
+        const feature = FEATURES.find((entry) => entry.id === id)
+        if (!feature) return false
+        return state[id] === true || (state[id] !== false && feature.defaultEnabled)
+      }
+      const sections = []
+      if (isOn('patch-runner')) sections.push(h(PatchSection, { key: 'patch', tr }))
+      if (isOn('custom-css')) sections.push(h(CustomCssSection, { key: 'css', tr }))
+      if (isOn('client-diagnostics')) sections.push(h(DiagnosticsSection, { key: 'diag', tr }))
+      if (isOn('session-tags')) sections.push(h(SessionTagsSection, { key: 'tags', tr }))
+      if (isOn('session-export')) sections.push(h(SessionExportHelp, { key: 'export', tr }))
+      if (sections.length === 0) return null
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, sections)
+    }
+
+    function PatchSection({ tr }) {
+      const [status, setStatus] = useState({ loading: true, patches: [], dir: '', error: '' })
+      const [busy, setBusy] = useState('')
+      const [result, setResult] = useState(null)
+
+      async function refresh() {
+        setStatus((prev) => ({ ...prev, loading: true }))
+        try {
+          const res = await fetch(PATCH_STATUS_ROUTE, { credentials: 'same-origin' })
+          const body = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+          setStatus({ loading: false, patches: body.patches || [], dir: body.dir || '', error: '' })
+        } catch (error) {
+          setStatus({ loading: false, patches: [], dir: '', error: String((error && error.message) || error) })
+        }
+      }
+
+      useEffect(() => {
+        void refresh()
+      }, [])
+
+      async function run(name) {
+        setBusy(name)
+        setResult(null)
+        try {
+          const res = await fetch(PATCH_RUN_ROUTE, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name }),
+          })
+          const body = await res.json().catch(() => ({}))
+          setResult({ name, ...body })
+        } catch (error) {
+          setResult({ name, ok: false, error: String((error && error.message) || error), stdout: '', stderr: '' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const rows = status.patches.map((patch) =>
+        h(
+          'div',
+          {
+            key: patch.name,
+            style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 0', borderTop: `1px solid ${T.border}` },
+          },
+          h(
+            'div',
+            { style: { flex: '1 1 auto', minWidth: 0 } },
+            h('div', { style: { fontFamily: T.fontCode, fontSize: 12, color: T.text } }, patch.name),
+            h(
+              'div',
+              { style: { fontSize: 10.5, color: T.caption, marginTop: 2 } },
+              `${(patch.bytes / 1024).toFixed(1)} KB · ${new Date(patch.mtime).toLocaleString()}`,
+            ),
+          ),
+          SmallButton({
+            label: busy === patch.name ? '运行中…' : tr('patch.run'),
+            disabled: Boolean(busy),
+            onClick: () => void run(patch.name),
+          }),
+        ),
+      )
+
+      const output = result
+        ? h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            h(
+              'div',
+              { style: { fontSize: 11, fontWeight: 600, color: result.ok ? '#22c55e' : '#ef4444' } },
+              `${result.name} · ${result.ok ? tr('patch.ok') : tr('patch.fail')}${Number.isFinite(result.exitCode) ? ` (exit ${result.exitCode})` : ''}`,
+            ),
+            result.stdout ? MonoBlock({ text: result.stdout }) : null,
+            result.stderr ? MonoBlock({ text: result.stderr }) : null,
+            result.error ? h('div', { style: { fontSize: 11, color: '#ef4444' } }, result.error) : null,
+          )
+        : null
+
+      return h(
+        SectionCard,
+        {
+          title: tr('patch.title'),
+          hint: status.dir ? `${tr('patch.hint')} · ${status.dir}` : tr('patch.hint'),
+          extra: SmallButton({ label: tr('patch.refresh'), disabled: status.loading, onClick: () => void refresh() }),
+        },
+        status.error
+          ? h('div', { style: { fontSize: 11, color: '#ef4444' } }, status.error)
+          : status.loading
+            ? h('div', { style: { fontSize: 11, color: T.tertiary } }, tr('patch.loading'))
+            : rows.length === 0
+              ? h('div', { style: { fontSize: 11, color: T.tertiary } }, tr('patch.empty'))
+              : h('div', null, rows),
+        output,
+      )
+    }
+
+    function CustomCssSection({ tr }) {
+      const [text, setText] = useState(() => readCustomCss())
+      const [savedAt, setSavedAt] = useState(0)
+
+      const save = () => {
+        writeStore(CUSTOM_CSS_KEY, text)
+        applyCustomCss(text)
+        setSavedAt(Date.now())
+      }
+
+      return h(
+        SectionCard,
+        {
+          title: tr('css.title'),
+          hint: tr('css.hint'),
+          extra: h(
+            'div',
+            { style: { display: 'flex', gap: 8 } },
+            SmallButton({ label: tr('css.apply'), primary: true, onClick: save }),
+            SmallButton({
+              label: tr('css.clear'),
+              onClick: () => {
+                setText('')
+                writeStore(CUSTOM_CSS_KEY, '')
+                applyCustomCss('')
+                setSavedAt(Date.now())
+              },
+            }),
+          ),
+        },
+        h('textarea', {
+          value: text,
+          spellCheck: false,
+          placeholder: tr('css.placeholder'),
+          onChange: (event) => setText(event.target.value),
+          style: {
+            minHeight: 150,
+            resize: 'vertical',
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: `1px solid ${T.border}`,
+            background: T.surface,
+            color: T.text,
+            fontFamily: T.fontCode,
+            fontSize: 12,
+            lineHeight: 1.6,
+            outline: 'none',
+          },
+        }),
+        savedAt
+          ? h('div', { style: { fontSize: 11, color: T.caption } }, tr('css.saved'))
+          : null,
+      )
+    }
+
+    function DiagnosticsSection({ tr }) {
+      const [tick, setTick] = useState(0)
+      const [copied, setCopied] = useState(false)
+
+      const build = () => {
+        const lines = []
+        lines.push(`time: ${new Date().toISOString()}`)
+        lines.push(`url: ${window.location.href}`)
+        lines.push(`ua: ${navigator.userAgent}`)
+        lines.push(`features: ${JSON.stringify(snapshotEnabled())}`)
+        lines.push(`customCss: ${readCustomCss().length} chars`)
+        lines.push(`sessionTags: ${Object.keys(readSessionTags()).length}`)
+        lines.push(`errors: ${clientErrors.length}`)
+        for (const entry of clientErrors.slice(-20)) {
+          lines.push(`  - ${entry.time} ${entry.kind}: ${entry.message}`)
+        }
+        return lines.join('\n')
+      }
+
+      return h(
+        SectionCard,
+        {
+          title: tr('diag.title'),
+          hint: tr('diag.hint'),
+          extra: h(
+            'div',
+            { style: { display: 'flex', gap: 8 } },
+            SmallButton({ label: tr('diag.refresh'), onClick: () => setTick(tick + 1) }),
+            SmallButton({
+              label: copied ? tr('diag.copied') : tr('diag.copy'),
+              primary: true,
+              onClick: () => {
+                const text = build()
+                const done = () => {
+                  setCopied(true)
+                  window.setTimeout(() => setCopied(false), 1600)
+                }
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  void navigator.clipboard.writeText(text).then(done, () => {
+                    setCopied(false)
+                  })
+                } else {
+                  setCopied(false)
+                }
+              },
+            }),
+          ),
+        },
+        MonoBlock({ text: build(), maxHeight: 260 }),
+        h(
+          'div',
+          { style: { fontSize: 10.5, color: T.caption } },
+          tr('diag.note'),
+        ),
+      )
+    }
+
+    function SessionTagsSection({ tr }) {
+      const [tags, setTags] = useState(() => readSessionTags())
+      useEffect(() => subscribeSessionTags(() => setTags(readSessionTags())), [])
+      const entries = Object.keys(tags).map((id) => ({ id, ...tags[id] }))
+      return h(
+        SectionCard,
+        { title: tr('tags.title'), hint: tr('tags.hint') },
+        entries.length === 0
+          ? h('div', { style: { fontSize: 11, color: T.tertiary } }, tr('tags.empty'))
+          : h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              entries.map((entry) =>
+                h(
+                  'div',
+                  { key: entry.id, style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 } },
+                  h('span', {
+                    style: {
+                      width: 9,
+                      height: 9,
+                      borderRadius: '50%',
+                      background: entry.color || TAG_COLORS[0],
+                      flex: '0 0 auto',
+                    },
+                  }),
+                  h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.tag || entry.id),
+                  SmallButton({
+                    label: tr('tags.remove'),
+                    onClick: () => {
+                      const next = readSessionTags()
+                      delete next[entry.id]
+                      writeSessionTags(next)
+                    },
+                  }),
+                ),
+              ),
+            ),
+      )
+    }
+
+    function SessionExportHelp({ tr }) {
+      return h(SectionCard, { title: tr('export.title'), hint: tr('export.hint') }, null)
     }
 
     function FeatureRow({ feature, enabled, first, onToggle, tr }) {
@@ -4187,6 +4661,53 @@ return module.exports;
       'feature.jobs-monitor.hint': '对话页签汇总本会话运行中的后台命令；右下角浮动入口汇总所有工作区，可拖动。',
       'feature.restart.label': '重启 / 热重载',
       'feature.restart.hint': '账户菜单里的重启与关闭、侧栏热重启与硬刷新按钮。具体行为在下方「重启」配置里。',
+      'feature.command-palette.label': '命令面板',
+      'feature.command-palette.hint': 'Ctrl/⌘+K 唤出全局搜索：跳转会话、打开设置、开关本插件的功能。',
+      'feature.patch-runner.label': '补丁状态与重放',
+      'feature.patch-runner.hint': '列出 patches/ 下的脚本，一键运行。DSH 升级会覆盖 node_modules，升级后在这里重打即可。',
+      'feature.more-diagrams.label': '更多图种',
+      'feature.more-diagrams.hint': '在 plot / flow 之外新增 sequence（时序）、tree（树形）、er（实体关系）、gantt（甘特）四种围栏。',
+      'feature.code-fences.label': '代码块增强',
+      'feature.code-fences.hint': '长代码折叠、语言标签与行数统计，减少聊天记录里的长代码占屏。',
+      'feature.session-tags.label': '会话标签',
+      'feature.session-tags.hint': '在侧栏会话上右键给会话打彩色标签，行上显示色点；设置页里统一查看与清除。',
+      'feature.client-diagnostics.label': '客户端诊断',
+      'feature.client-diagnostics.hint': '收集页面加载错误与本机状态，一键复制成报告，方便贴给排障的人。',
+      'feature.session-export.label': '会话导出',
+      'feature.session-export.hint': '在侧栏会话上右键即可把整段会话（含工具调用）存成单文件 Markdown 或 HTML。',
+      'feature.custom-css.label': '自定义样式',
+      'feature.custom-css.hint': '注入自己的 CSS，改字体、字号、间距与配色。',
+      'patch.title': '补丁脚本',
+      'patch.hint': '脚本本身幂等，可以重复运行。',
+      'patch.run': '运行',
+      'patch.refresh': '刷新',
+      'patch.loading': '正在读取 patches/ …',
+      'patch.empty': 'patches/ 目录里没有可运行的脚本。',
+      'patch.ok': '完成',
+      'patch.fail': '失败',
+      'css.title': '自定义 CSS',
+      'css.hint': '保存后立即生效，作用于整个界面。写错时点击「清空」即可恢复。',
+      'css.apply': '保存并应用',
+      'css.clear': '清空',
+      'css.placeholder': ':root { --dsh-font-body: "PingFang SC", system-ui; }\n.chat-message { line-height: 1.75; }',
+      'css.saved': '已应用到当前页面。',
+      'diag.title': '客户端诊断',
+      'diag.hint': '这段文本只在本机生成，不包含会话正文。',
+      'diag.refresh': '刷新',
+      'diag.copy': '复制报告',
+      'diag.copied': '已复制',
+      'diag.note': '用于排查「页面报错 / 插件没加载 / 样式异常」类问题。',
+      'tags.title': '会话标签',
+      'tags.hint': '在侧栏会话上右键即可设置标签；这里统一查看与清除。',
+      'tags.empty': '还没有给任何会话打标签。',
+      'tags.remove': '移除',
+      'export.title': '会话导出',
+      'export.hint': '在侧栏会话上右键，菜单里有「导出 Markdown / 导出 HTML」；导出内容含工具调用与结果。',
+      'menu.exportMd': '导出 Markdown',
+      'menu.exportHtml': '导出 HTML',
+      'menu.tagSet': '设置会话标签…',
+      'menu.tagEdit': '修改会话标签…',
+      'menu.tagClear': '清除会话标签',
     }
     const EN = {
       'section.label': 'Toolkit',
@@ -4230,6 +4751,905 @@ return module.exports;
       'feature.jobs-monitor.hint': 'A conversation tab for this session’s live jobs plus a draggable floating entry that aggregates every workspace.',
       'feature.restart.label': 'Restart / hot reload',
       'feature.restart.hint': 'Restart and close items in the account menu, plus the sidebar hot-reload and hard-refresh buttons. The exact commands live in the restart settings below.',
+      'feature.command-palette.label': 'Command palette',
+      'feature.command-palette.hint': 'Ctrl/⌘+K opens a global search over sessions, settings and this toolkit\'s switches.',
+      'feature.patch-runner.label': 'Patch runner',
+      'feature.patch-runner.hint': 'Lists the scripts under patches/ and runs one with a click, so a DSH upgrade does not force a terminal trip.',
+      'feature.more-diagrams.label': 'More diagrams',
+      'feature.more-diagrams.hint': 'Adds sequence, tree, er and gantt fences next to plot / flow.',
+      'feature.code-fences.label': 'Code block tools',
+      'feature.code-fences.hint': 'Collapse long code, show the language tag and line count.',
+      'feature.session-tags.label': 'Session tags',
+      'feature.session-tags.hint': 'Right-click a session in the sidebar to give it a colour tag; the row shows the dot.',
+      'feature.client-diagnostics.label': 'Client diagnostics',
+      'feature.client-diagnostics.hint': 'Collects page load errors and local state into one copyable report.',
+      'feature.session-export.label': 'Session export',
+      'feature.session-export.hint': 'Right-click a session in the sidebar to save the whole conversation, tool calls included, as one Markdown or HTML file.',
+      'feature.custom-css.label': 'Custom CSS',
+      'feature.custom-css.hint': 'Inject your own CSS for fonts, sizes, spacing and colours.',
+      'patch.title': 'Patch scripts',
+      'patch.hint': 'Scripts are idempotent, so running them twice is safe.',
+      'patch.run': 'Run',
+      'patch.refresh': 'Refresh',
+      'patch.loading': 'Reading patches/ …',
+      'patch.empty': 'No runnable script in patches/.',
+      'patch.ok': 'done',
+      'patch.fail': 'failed',
+      'css.title': 'Custom CSS',
+      'css.hint': 'Applied immediately to the whole interface. Clear it to fall back to the shipped look.',
+      'css.apply': 'Save and apply',
+      'css.clear': 'Clear',
+      'css.placeholder': ':root { --dsh-font-body: "PingFang SC", system-ui; }\n.chat-message { line-height: 1.75; }',
+      'css.saved': 'Applied to this page.',
+      'diag.title': 'Client diagnostics',
+      'diag.hint': 'Built in this browser only; it carries no conversation content.',
+      'diag.refresh': 'Refresh',
+      'diag.copy': 'Copy report',
+      'diag.copied': 'Copied',
+      'diag.note': 'Useful when the page throws, a plugin never loads, or the styling looks wrong.',
+      'tags.title': 'Session tags',
+      'tags.hint': 'Right-click a session in the sidebar and pick the tag entry; review or clear them here.',
+      'tags.empty': 'No session has a tag yet.',
+      'tags.remove': 'Remove',
+      'export.title': 'Session export',
+      'export.hint': 'Right-click a session in the sidebar: the menu offers Export as Markdown / HTML, tool calls and results included.',
+      'menu.exportMd': 'Export as Markdown',
+      'menu.exportHtml': 'Export as HTML',
+      'menu.tagSet': 'Set session tag…',
+      'menu.tagEdit': 'Edit session tag…',
+      'menu.tagClear': 'Clear session tag',
+    }
+
+    // -----------------------------------------------------------------
+    // Extra diagram fences: sequence / tree / er / gantt.
+    //
+    // Each one stays a plain HTML/CSS drawing: no canvas, no dependency, so it
+    // renders crisp at any zoom and streams in without a redraw.
+    // -----------------------------------------------------------------
+    function DiagramFrame({ children, extra }) {
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            padding: '14px 16px',
+            border: `1px solid ${T.border}`,
+            borderRadius: T.radiusMd,
+            background: T.base,
+            overflowX: 'auto',
+          },
+        },
+        extra || null,
+        children,
+      )
+    }
+
+    function DiagramError({ message }) {
+      return h(
+        'div',
+        { style: { fontSize: 12, lineHeight: 1.6, color: '#ef4444', fontFamily: T.fontCode } },
+        message,
+      )
+    }
+
+    function diagramCaption(text) {
+      return h(
+        'div',
+        { style: { fontSize: 10.5, color: T.caption, fontFamily: T.fontCode, letterSpacing: 0.3 } },
+        text,
+      )
+    }
+
+    function parseTreeSpec(source) {
+      const roots = []
+      const stack = [{ indent: -1, node: null }]
+      for (const raw of String(source || '').split('\n')) {
+        const expanded = raw.replace(/\t/g, '  ')
+        if (!expanded.trim()) continue
+        const indent = expanded.length - expanded.replace(/^ +/, '').length
+        const label = expanded.trim().replace(/^[-*+]\s*/, '')
+        const node = { label, children: [] }
+        while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop()
+        const parent = stack[stack.length - 1].node
+        if (parent) parent.children.push(node)
+        else roots.push(node)
+        stack.push({ indent, node })
+      }
+      return roots
+    }
+
+    function TreeNode({ node }) {
+      return h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', gap: 12 } },
+        h(
+          'div',
+          {
+            style: {
+              padding: '4px 10px',
+              border: `1px solid ${T.border}`,
+              borderRadius: 7,
+              background: T.surface,
+              color: T.text,
+              fontSize: 12,
+              whiteSpace: 'nowrap',
+            },
+          },
+          node.label,
+        ),
+        node.children.length
+          ? h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  paddingLeft: 14,
+                  borderLeft: `1px solid ${T.border}`,
+                },
+              },
+              node.children.map((child, index) => h(TreeNode, { key: index, node: child })),
+            )
+          : null,
+      )
+    }
+
+    function TreeFence({ code }) {
+      const roots = parseTreeSpec(code)
+      if (!roots.length) return h(DiagramFrame, null, h(DiagramError, { message: 'tree: 至少写一行节点，缩进表示层级' }))
+      return h(
+        DiagramFrame,
+        { extra: diagramCaption('tree · 缩进表示层级') },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, roots.map((node, index) => h(TreeNode, { key: index, node }))),
+      )
+    }
+
+    function parseSequenceSpec(source) {
+      const actors = []
+      const messages = []
+      const addActor = (name) => {
+        if (name && actors.indexOf(name) < 0) actors.push(name)
+      }
+      for (const raw of String(source || '').split('\n')) {
+        const line = raw.trim()
+        if (!line || line.startsWith('#') || line.startsWith('//')) continue
+        const match = /^(.*?)\s*(-->|->)\s*(.*?)(?:\s*:\s*(.*))?$/.exec(line)
+        if (!match) return { error: `sequence: 看不懂这一行 → ${line}` }
+        const from = match[1].trim()
+        const to = match[3].trim()
+        if (!from || !to) return { error: `sequence: 缺少参与者 → ${line}` }
+        addActor(from)
+        addActor(to)
+        messages.push({ from, to, dashed: match[2] === '-->', label: (match[4] || '').trim() })
+      }
+      if (!messages.length) return { error: 'sequence: 至少写一行「A -> B : 文本」' }
+      return { actors, messages }
+    }
+
+    function SequenceFence({ code }) {
+      const parsed = parseSequenceSpec(code)
+      if (parsed.error) return h(DiagramFrame, null, h(DiagramError, { message: parsed.error }))
+      return h(
+        DiagramFrame,
+        { extra: diagramCaption('sequence · 自上而下按顺序') },
+        h(
+          'div',
+          { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
+          parsed.actors.map((actor) =>
+            h(
+              'span',
+              {
+                key: actor,
+                style: {
+                  padding: '3px 9px',
+                  borderRadius: 99,
+                  border: `1px solid ${T.border}`,
+                  background: T.surface,
+                  color: T.text,
+                  fontSize: 11.5,
+                  fontFamily: T.fontCode,
+                },
+              },
+              actor,
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 7, marginTop: 2 } },
+          parsed.messages.map((message, index) =>
+            h(
+              'div',
+              { key: index, style: { display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 } },
+              h(
+                'span',
+                { style: { fontFamily: T.fontCode, color: T.text, minWidth: 56, textAlign: 'right' } },
+                message.from,
+              ),
+              h(
+                'span',
+                { style: { flex: '0 0 120px', display: 'flex', alignItems: 'center', gap: 4, color: T.tertiary } },
+                h('span', {
+                  style: {
+                    flex: '1 1 auto',
+                    borderTop: `1px ${message.dashed ? 'dashed' : 'solid'} ${T.border}`,
+                  },
+                }),
+                h('span', { style: { fontSize: 9 } }, '▶'),
+              ),
+              h('span', { style: { fontFamily: T.fontCode, color: T.text, minWidth: 56 } }, message.to),
+              message.label ? h('span', { style: { color: T.secondary } }, message.label) : null,
+            ),
+          ),
+        ),
+      )
+    }
+
+    function parseErSpec(source) {
+      const entities = []
+      const relations = []
+      const addEntity = (name) => {
+        if (name && entities.indexOf(name) < 0) entities.push(name)
+      }
+      for (const raw of String(source || '').split('\n')) {
+        const line = raw.trim()
+        if (!line || line.startsWith('#') || line.startsWith('//')) continue
+        const match = /^(\S+)\s*([|o{}<>.\-]+)\s*(\S+)\s*(?::\s*(.*))?$/.exec(line)
+        if (!match) return { error: `er: 看不懂这一行 → ${line}` }
+        addEntity(match[1])
+        addEntity(match[3])
+        relations.push({ left: match[1], card: match[2], right: match[3], label: (match[4] || '').trim() })
+      }
+      if (!relations.length) return { error: 'er: 至少写一行「A ||--o{ B : 关系」' }
+      return { entities, relations }
+    }
+
+    function entityChip(name) {
+      return h(
+        'span',
+        {
+          style: {
+            padding: '4px 10px',
+            border: `1px solid ${T.border}`,
+            borderRadius: 7,
+            background: T.surface,
+            color: T.text,
+            fontSize: 12,
+            fontFamily: T.fontCode,
+            whiteSpace: 'nowrap',
+          },
+        },
+        name,
+      )
+    }
+
+    function ErFence({ code }) {
+      const parsed = parseErSpec(code)
+      if (parsed.error) return h(DiagramFrame, null, h(DiagramError, { message: parsed.error }))
+      return h(
+        DiagramFrame,
+        { extra: diagramCaption(`er · ${parsed.entities.length} 个实体 / ${parsed.relations.length} 条关系`) },
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          parsed.relations.map((relation, index) =>
+            h(
+              'div',
+              { key: index, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              entityChip(relation.left),
+              h(
+                'span',
+                {
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    color: T.tertiary,
+                    fontSize: 11,
+                    fontFamily: T.fontCode,
+                  },
+                },
+                h('span', null, relation.card),
+                relation.label ? h('span', { style: { color: T.secondary } }, relation.label) : null,
+                h('span', { style: { fontSize: 9 } }, '▶'),
+              ),
+              entityChip(relation.right),
+            ),
+          ),
+        ),
+      )
+    }
+
+    function parseGanttSpec(source) {
+      const rows = []
+      let cursor = 0
+      for (const raw of String(source || '').split('\n')) {
+        const line = raw.trim()
+        if (!line || line.startsWith('#') || line.startsWith('//')) continue
+        const split = line.split(':')
+        const name = split[0].trim()
+        const rest = split.slice(1).join(':').trim()
+        const parts = rest.split(',').map((part) => part.trim()).filter(Boolean)
+        const leading = (text) => {
+          const match = /^(\d+(?:\.\d+)?)\s*(?:d|天)?$/i.exec(text || '')
+          return match ? Number(match[1]) : null
+        }
+        let start = cursor
+        let days = 1
+        if (parts.length >= 2) {
+          const parsedStart = leading(parts[0])
+          const parsedDays = leading(parts[1])
+          if (parsedStart === null || parsedDays === null) {
+            return { error: `gantt: 「${line}」要写成「名称 : 起始天, 天数」` }
+          }
+          start = parsedStart
+          days = Math.max(0.5, parsedDays)
+        } else if (parts.length === 1) {
+          const parsedDays = leading(parts[0])
+          if (parsedDays === null) return { error: `gantt: 「${line}」要写成「名称 : 天数」` }
+          start = cursor
+          days = Math.max(0.5, parsedDays)
+        }
+        rows.push({ name, start, days })
+        cursor = Math.max(cursor, start + days)
+      }
+      if (!rows.length) return { error: 'gantt: 至少写一行「名称 : 3d」' }
+      return { rows }
+    }
+
+    function GanttFence({ code }) {
+      const parsed = parseGanttSpec(code)
+      if (parsed.error) return h(DiagramFrame, null, h(DiagramError, { message: parsed.error }))
+      const rows = parsed.rows
+      const min = Math.min(...rows.map((row) => row.start))
+      const max = Math.max(...rows.map((row) => row.start + row.days))
+      const span = Math.max(1, max - min)
+      const palette = ['#3b82f6', '#22c55e', '#f59e0b', '#a855f7', '#14b8a6', '#ef4444', '#ec4899', '#6b7280']
+      return h(
+        DiagramFrame,
+        { extra: diagramCaption(`gantt · ${rows.length} 项 / ${span} 天`) },
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 7 } },
+          rows.map((row, index) =>
+            h(
+              'div',
+              {
+                key: index,
+                style: { display: 'grid', gridTemplateColumns: '132px 1fr 52px', alignItems: 'center', gap: 10 },
+              },
+              h(
+                'span',
+                {
+                  style: {
+                    fontSize: 12,
+                    color: T.text,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  },
+                },
+                row.name,
+              ),
+              h(
+                'div',
+                { style: { position: 'relative', height: 16, background: T.surface, borderRadius: 4 } },
+                h('div', {
+                  style: {
+                    position: 'absolute',
+                    left: `${((row.start - min) / span) * 100}%`,
+                    width: `${Math.max(1.5, (row.days / span) * 100)}%`,
+                    top: 0,
+                    bottom: 0,
+                    borderRadius: 4,
+                    background: palette[index % palette.length],
+                    opacity: 0.85,
+                  },
+                }),
+              ),
+              h(
+                'span',
+                { style: { fontSize: 10.5, color: T.caption, fontFamily: T.fontCode } },
+                `${row.days}d`,
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+
+    // -----------------------------------------------------------------
+    // Session export: two buttons beside the session title.
+    // -----------------------------------------------------------------
+    function sessionIdFromLocation() {
+      try {
+        const url = new URL(window.location.href)
+        const query = url.searchParams.get('session') || url.searchParams.get('sessionId')
+        if (query) return query
+        const match = url.pathname.match(/\/(?:s|session)\/([A-Za-z0-9._:-]+)/)
+        return match ? match[1] : ''
+      } catch {
+        return ''
+      }
+    }
+
+    async function downloadSessionExport(sessionId, format) {
+      const res = await fetch(
+        `${SESSION_EXPORT_ROUTE}?id=${encodeURIComponent(sessionId)}&format=${format}`,
+        { credentials: 'same-origin' },
+      )
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`
+        try {
+          const body = await res.json()
+          if (body && body.error) detail = String(body.error)
+        } catch {
+          /* keep the status text */
+        }
+        throw new Error(detail)
+      }
+      const blob = await res.blob()
+      const disposition = res.headers.get('content-disposition') || ''
+      const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+      const name = match ? decodeURIComponent(match[1]) : `session.${format}`
+      const href = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = href
+      anchor.download = name
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(href), 4000)
+    }
+
+    // Session tags: a colour dot in the sidebar row; the editor itself is
+    // reached from the session context menu (nothing sits on the title bar).
+
+    // -----------------------------------------------------------------
+    function readTagOf(sessionId) {
+      if (!sessionId) return undefined
+      const tags = readSessionTags()
+      return tags[sessionId]
+    }
+
+    function SessionTagDot({ sessionId }) {
+      const [tag, setTag] = useState(() => readTagOf(sessionId))
+      useEffect(() => {
+        setTag(readTagOf(sessionId))
+        return subscribeSessionTags(() => setTag(readTagOf(sessionId)))
+      }, [sessionId])
+      if (!tag) return null
+      return h('span', {
+        title: tag.tag || '',
+        style: {
+          display: 'inline-block',
+          width: 7,
+          height: 7,
+          borderRadius: '50%',
+          background: tag.color || TAG_COLORS[0],
+          marginRight: 5,
+          flex: '0 0 auto',
+        },
+      })
+    }
+
+    // Tag editor: a store so the context menu can open it, plus one overlay
+    // host that renders the popup for whichever session was picked.
+    let tagEditorSession = null
+    const tagEditorWatchers = new Set()
+
+    function readTagEditor() {
+      return tagEditorSession
+    }
+
+    function openTagEditor(sessionId) {
+      tagEditorSession = sessionId || null
+      for (const watcher of tagEditorWatchers) watcher()
+    }
+
+    function closeTagEditor() {
+      tagEditorSession = null
+      for (const watcher of tagEditorWatchers) watcher()
+    }
+
+    function subscribeTagEditor(watcher) {
+      tagEditorWatchers.add(watcher)
+      return () => tagEditorWatchers.delete(watcher)
+    }
+
+    function TagEditorPopup({ sessionId, onClose }) {
+      const current = readTagOf(sessionId)
+      const [text, setText] = useState(current ? current.tag || '' : '')
+      const [color, setColor] = useState(current ? current.color || TAG_COLORS[0] : TAG_COLORS[0])
+      const save = () => {
+        const next = readSessionTags()
+        if (!text.trim()) delete next[sessionId]
+        else next[sessionId] = { tag: text.trim().slice(0, 40), color }
+        writeSessionTags(next)
+        onClose()
+      }
+      const clear = () => {
+        const next = readSessionTags()
+        delete next[sessionId]
+        writeSessionTags(next)
+        onClose()
+      }
+      return h(
+        'div',
+        {
+          onMouseDown: (event) => {
+            if (event.target === event.currentTarget) onClose()
+          },
+          style: {
+            position: 'fixed',
+            inset: 0,
+            zIndex: 62,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(0, 0, 0, 0.32)',
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              width: 300,
+              padding: 16,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              border: `1px solid ${T.border}`,
+              borderRadius: T.radiusMd,
+              background: T.base,
+              boxShadow: '0 20px 48px rgba(0, 0, 0, 0.32)',
+            },
+          },
+          h('div', { style: { fontSize: 13, fontWeight: 600, color: T.text } }, '会话标签'),
+          h('input', {
+            autoFocus: true,
+            value: text,
+            maxLength: 40,
+            placeholder: '例如：客户问题 / 实验 / 待跟进',
+            onChange: (event) => setText(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') save()
+              if (event.key === 'Escape') onClose()
+            },
+            style: {
+              boxSizing: 'border-box',
+              width: '100%',
+              padding: '7px 9px',
+              fontSize: 13,
+              color: T.text,
+              background: T.panel || 'transparent',
+              border: `1px solid ${T.border}`,
+              borderRadius: T.radiusSm || 6,
+              outline: 'none',
+            },
+          }),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            TAG_COLORS.map((entry) =>
+              h('button', {
+                key: entry,
+                type: 'button',
+                title: entry,
+                onClick: () => setColor(entry),
+                style: {
+                  width: 22,
+                  height: 22,
+                  padding: 0,
+                  borderRadius: '50%',
+                  cursor: 'pointer',
+                  background: entry,
+                  border: color === entry ? `2px solid ${T.text}` : '1px solid rgba(0, 0, 0, 0.18)',
+                },
+              }),
+            ),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+            h(SmallButton, { label: '清除', onClick: clear, disabled: !current }),
+            h(SmallButton, { label: '取消', onClick: onClose }),
+            h(SmallButton, { label: '保存', onClick: save, primary: true }),
+          ),
+        ),
+      )
+    }
+
+    function TagEditorHost() {
+      const [sessionId, setSessionId] = useState(readTagEditor)
+      useEffect(() => {
+        setSessionId(readTagEditor())
+        return subscribeTagEditor(() => setSessionId(readTagEditor()))
+      }, [])
+      if (!sessionId) return null
+      return h(TagEditorPopup, { sessionId, onClose: closeTagEditor })
+    }
+
+    function CommandPaletteHost(props) {
+      const tr = props.t || ((key) => key)
+      const sessionSelector = props.useSessions || (() => ({}))
+      const ids = sessionSelector((state) => (state && state.ids) || [])
+      const byId = sessionSelector((state) => (state && state.byId) || {})
+      const [open, setOpen] = useState(false)
+      const [query, setQuery] = useState('')
+      const [cursor, setCursor] = useState(0)
+
+      useEffect(() => {
+        const onKey = (event) => {
+          const mod = event.metaKey || event.ctrlKey
+          if (mod && !event.altKey && (event.key === 'k' || event.key === 'K')) {
+            event.preventDefault()
+            event.stopPropagation()
+            setOpen((prev) => !prev)
+            setQuery('')
+            setCursor(0)
+            return
+          }
+          if (event.key === 'Escape' && open) {
+            event.preventDefault()
+            setOpen(false)
+          }
+        }
+        window.addEventListener('keydown', onKey, true)
+        return () => window.removeEventListener('keydown', onKey, true)
+      }, [open])
+
+      const sessionCommands = []
+      for (const id of ids) {
+        const summary = byId[id]
+        if (!summary) continue
+        const title = summary.displayTitle || summary.title || id
+        sessionCommands.push({
+          kind: 'session',
+          key: `session:${id}`,
+          label: title,
+          hint: summary.cwd ? basename(summary.cwd) : '会话',
+          run: () => {
+            setOpen(false)
+            if (props.openSession) props.openSession(id)
+          },
+        })
+      }
+      const featureCommands = FEATURES.map((feature) => {
+        const enabled = isFeatureEnabled(feature.id)
+        return {
+          kind: 'feature',
+          key: `feature:${feature.id}`,
+          label: tr(feature.labelKey),
+          hint: enabled ? '已开启 · 回车关闭' : '已关闭 · 回车开启',
+          run: () => {
+            setFeatureEnabled(feature.id, !enabled)
+            setOpen(false)
+          },
+        }
+      })
+      const all = sessionCommands.concat(featureCommands)
+      const needle = query.trim().toLowerCase()
+      const matches = needle
+        ? all.filter(
+            (entry) =>
+              entry.label.toLowerCase().includes(needle) || entry.hint.toLowerCase().includes(needle),
+          )
+        : all
+      const visible = matches.slice(0, 40)
+      const activeIndex = Math.min(cursor, Math.max(0, visible.length - 1))
+
+      if (!open) return null
+
+      return h(
+        'div',
+        {
+          onMouseDown: (event) => {
+            if (event.target === event.currentTarget) setOpen(false)
+          },
+          style: {
+            position: 'fixed',
+            inset: 0,
+            zIndex: 60,
+            background: 'rgba(0, 0, 0, 0.34)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'center',
+            paddingTop: '14vh',
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              width: 'min(640px, 92vw)',
+              maxHeight: '66vh',
+              display: 'flex',
+              flexDirection: 'column',
+              border: `1px solid ${T.border}`,
+              borderRadius: 12,
+              background: T.base,
+              boxShadow: '0 20px 60px rgba(0, 0, 0, 0.35)',
+              overflow: 'hidden',
+            },
+          },
+          h('input', {
+            value: query,
+            autoFocus: true,
+            placeholder: '搜索会话或功能开关…',
+            onChange: (event) => {
+              setQuery(event.target.value)
+              setCursor(0)
+            },
+            onKeyDown: (event) => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                setCursor((activeIndex + 1) % Math.max(1, visible.length))
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                setCursor((activeIndex - 1 + visible.length) % Math.max(1, visible.length))
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                const target = visible[activeIndex]
+                if (target) target.run()
+              } else if (event.key === 'Escape') {
+                setOpen(false)
+              }
+            },
+            style: {
+              padding: '13px 16px',
+              border: 'none',
+              borderBottom: `1px solid ${T.border}`,
+              background: 'transparent',
+              color: T.text,
+              fontSize: 14,
+              outline: 'none',
+            },
+          }),
+          h(
+            'div',
+            { style: { overflowY: 'auto', padding: 6 } },
+            visible.length === 0
+              ? h('div', { style: { padding: '14px 12px', fontSize: 12, color: T.tertiary } }, '没有匹配项')
+              : visible.map((entry, index) =>
+                  h(
+                    'div',
+                    {
+                      key: entry.key,
+                      onMouseEnter: () => setCursor(index),
+                      onClick: entry.run,
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        cursor: 'pointer',
+                        background: index === activeIndex ? T.surface : 'transparent',
+                      },
+                    },
+                    h(
+                      'span',
+                      {
+                        style: {
+                          flex: '0 0 auto',
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                          letterSpacing: 0.4,
+                          padding: '2px 6px',
+                          borderRadius: 5,
+                          color: entry.kind === 'session' ? '#3b82f6' : '#a855f7',
+                          background: entry.kind === 'session' ? 'rgba(59,130,246,0.14)' : 'rgba(168,85,247,0.14)',
+                        },
+                      },
+                      entry.kind === 'session' ? '会话' : '功能',
+                    ),
+                    h(
+                      'span',
+                      {
+                        style: {
+                          flex: '1 1 auto',
+                          minWidth: 0,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          fontSize: 13,
+                          color: T.text,
+                        },
+                      },
+                      entry.label,
+                    ),
+                    h('span', { style: { flex: '0 0 auto', fontSize: 10.5, color: T.caption } }, entry.hint),
+                  ),
+                ),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                padding: '7px 14px',
+                borderTop: `1px solid ${T.border}`,
+                fontSize: 10.5,
+                color: T.caption,
+                fontFamily: T.fontCode,
+              },
+            },
+            '↑↓ 选择 · ↵ 执行 · esc 关闭 · ctrl/⌘+K 唤出',
+          ),
+        ),
+      )
+    }
+
+    // -----------------------------------------------------------------
+    // Code block tools: language tag, line count, collapse.
+    // -----------------------------------------------------------------
+    const CODE_TOOL_SKIP = new Set(['plot', 'flow', 'sequence', 'tree', 'er', 'gantt', 'math', 'diff', 'patch'])
+
+    function CodeFenceTools({ lang, code, streaming, children }) {
+      const [collapsed, setCollapsed] = useState(false)
+      const language = String(lang || '').toLowerCase()
+      const lineCount = String(code || '').split('\n').length
+      if (CODE_TOOL_SKIP.has(language)) return children
+      if (!children) return null
+      const collapsible = !streaming && lineCount > 24
+      return h(
+        'div',
+        { style: { position: 'relative' } },
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '0 2px 4px',
+              fontSize: 10.5,
+              color: T.caption,
+              fontFamily: T.fontCode,
+            },
+          },
+          h('span', null, language || 'text'),
+          h('span', { style: { opacity: 0.6 } }, `${lineCount} 行`),
+          collapsible
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setCollapsed((prev) => !prev),
+                  style: {
+                    appearance: 'none',
+                    border: 'none',
+                    background: 'transparent',
+                    color: T.caption,
+                    fontFamily: T.fontCode,
+                    fontSize: 10.5,
+                    cursor: 'pointer',
+                    padding: '0 2px',
+                    textDecoration: 'underline',
+                  },
+                },
+                collapsed ? '展开' : '折叠',
+              )
+            : null,
+        ),
+        h(
+          'div',
+          {
+            style: collapsed
+              ? {
+                  maxHeight: 120,
+                  overflow: 'hidden',
+                  WebkitMaskImage: 'linear-gradient(#000 55%, transparent)',
+                  maskImage: 'linear-gradient(#000 55%, transparent)',
+                }
+              : null,
+          },
+          children,
+        ),
+      )
     }
 
     // -----------------------------------------------------------------
@@ -4406,6 +5826,215 @@ return module.exports;
         }
       }, 'dsh-toolkit: jobs conversation tab')
 
+      // Session actions: export and tags live in the session context menu, so
+      // nothing is added to the title bar. The trailing dot still shows a tag
+      // at a glance while the row is idle.
+      ctx.effect(() => {
+        const owned = { menu: null, dot: null }
+        const sync = () => {
+          if (owned.menu) {
+            owned.menu()
+            owned.menu = null
+          }
+          if (owned.dot) {
+            owned.dot()
+            owned.dot = null
+          }
+          const exportOn = isFeatureEnabled('session-export')
+          const tagsOn = isFeatureEnabled('session-tags')
+          if (!exportOn && !tagsOn) return
+          owned.menu = ctx.contextMenus.register({
+            id: 'dsh-toolkit/session-actions',
+            target: 'session',
+            order: 400,
+            observe: () => [ctx.locale],
+            resolve: ({ sessionId }) => {
+              const items = []
+              if (isFeatureEnabled('session-export')) {
+                items.push({
+                  id: 'export-md',
+                  label: t('menu.exportMd'),
+                  run: () => {
+                    downloadSessionExport(sessionId, 'md').catch((error) =>
+                      console.warn('[dsh-toolkit] session export failed:', error),
+                    )
+                  },
+                })
+                items.push({
+                  id: 'export-html',
+                  label: t('menu.exportHtml'),
+                  run: () => {
+                    downloadSessionExport(sessionId, 'html').catch((error) =>
+                      console.warn('[dsh-toolkit] session export failed:', error),
+                    )
+                  },
+                })
+              }
+              if (isFeatureEnabled('session-tags')) {
+                const tagged = readTagOf(sessionId)
+                items.push({
+                  id: 'tag-set',
+                  label: tagged ? t('menu.tagEdit') : t('menu.tagSet'),
+                  separatorBefore: items.length > 0,
+                  run: () => openTagEditor(sessionId),
+                })
+                if (tagged) {
+                  items.push({
+                    id: 'tag-clear',
+                    label: t('menu.tagClear'),
+                    run: () => {
+                      const next = readSessionTags()
+                      delete next[sessionId]
+                      writeSessionTags(next)
+                    },
+                  })
+                }
+              }
+              return items
+            },
+          })
+          owned.dot = ctx.slots.inject('sidebar.session.row.trailing', () =>
+            ctx.slots.register(
+              { name: 'sidebar.session.row.trailing', id: 'dsh-toolkit/session-tag-dot' },
+              SessionTagDot,
+            ),
+          )
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (owned.menu) owned.menu()
+          if (owned.dot) owned.dot()
+        }
+      }, 'dsh-toolkit: session actions')
+
+      // Tag editor overlay: the context menu opens it, one host renders it.
+      ctx.effect(() => {
+        let dispose = null
+        const sync = () => {
+          if (dispose) {
+            dispose()
+            dispose = null
+          }
+          if (!isFeatureEnabled('session-tags')) return
+          dispose = ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register({ name: 'shell.overlay', id: 'dsh-toolkit/tag-editor' }, TagEditorHost),
+          )
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (dispose) dispose()
+          dispose = null
+        }
+      }, 'dsh-toolkit: tag editor')
+
+      // Command palette: a global Ctrl/⌘+K over sessions and feature switches.
+      ctx.effect(() => {
+        let dispose = null
+        const sync = () => {
+          if (dispose) {
+            dispose()
+            dispose = null
+          }
+          if (!isFeatureEnabled('command-palette')) return
+          const openSession = (id) => ctx.uiWorkspace.openSession(id)
+          dispose = ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register(
+              {
+                name: 'shell.overlay',
+                id: 'dsh-toolkit/command-palette',
+                inject: () => ({ t: (key) => t(key), openSession }),
+              },
+              CommandPaletteHost,
+            ),
+          )
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (dispose) dispose()
+          dispose = null
+        }
+      }, 'dsh-toolkit: command palette')
+
+      // Code block tools: a wildcard fence layer that decorates the shipped
+      // code block with a language tag, line count and a collapse toggle. A
+      // replacement layer (plot/flow/…) never renders children, so this one
+      // stays out of the way; the skip set also covers our own diagrams.
+      ctx.effect(() => {
+        let dispose = null
+        const sync = () => {
+          if (dispose) {
+            dispose()
+            dispose = null
+          }
+          if (!isFeatureEnabled('code-fences')) return
+          dispose = ctx.slots.inject('conversation.chat.markdown.fence', () =>
+            ctx.slots.register(
+              { name: 'conversation.chat.markdown.fence', id: 'dsh-toolkit/fence/code-tools', order: -100 },
+              CodeFenceTools,
+            ),
+          )
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (dispose) dispose()
+          dispose = null
+        }
+      }, 'dsh-toolkit: code block tools')
+
+      // Custom CSS: applied on load and whenever the switch or the text changes.
+      ctx.effect(() => {
+        const applyNow = () => {
+          applyCustomCss(isFeatureEnabled('custom-css') ? readCustomCss() : '')
+        }
+        applyNow()
+        const unsubscribe = subscribeFeatureChanges(applyNow)
+        return () => {
+          unsubscribe()
+          applyCustomCss('')
+        }
+      }, 'dsh-toolkit: custom css')
+
+      // more-diagrams — sequence / tree / ER / Gantt fences (#7).
+      ctx.effect(() => {
+        let disposers = []
+        const sync = () => {
+          const on = isFeatureEnabled('more-diagrams')
+          if (!on) {
+            for (const dispose of disposers.splice(0)) dispose()
+            return
+          }
+          if (disposers.length > 0) return
+          const diagrams = {
+            sequence: SequenceFence,
+            tree: TreeFence,
+            er: ErFence,
+            gantt: GanttFence,
+          }
+          for (const [key, component] of Object.entries(diagrams)) {
+            disposers.push(ctx.slots.register({
+              name: 'conversation.chat.markdown.fence',
+              id: 'dsh-toolkit/fence/' + key,
+              key,
+              order: -100,
+              component,
+            }))
+          }
+        }
+        const unsubscribe = subscribeFeatureChanges(sync)
+        sync()
+        return () => {
+          unsubscribe()
+          for (const dispose of disposers.splice(0)) dispose()
+        }
+      })
       // restart / stop / hot reload — the client half mounts its own DOM.
       ctx.effect(() => {
         let dispose = null
@@ -4438,7 +6067,7 @@ return module.exports;
 
     return {
       name: NS,
-      inject: ['slots', 'locale', 'uiWorkspace', 'remote', 'remote.settings', 'remote.credentials', 'jobs', 'sessions'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'remote', 'remote.settings', 'remote.credentials', 'jobs', 'sessions', 'contextMenus'],
       apply,
     }
   },

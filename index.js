@@ -11,11 +11,13 @@
  * design (no method returns a secret), so revealing a value the owner already
  * stored on this machine needs one loopback-only route. See credentialsRoute().
  */
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { gunzipSync, inflateSync, zstdDecompressSync } from 'node:zlib'
 import Schema from '@deepseek-ai/schemastery'
 
 const CREDENTIALS_ROUTE = '/api/credentials-plain/read'
@@ -172,6 +174,395 @@ function credentialsRoute(req, res, secure) {
   })()
 }
 
+
+// ── Toolkit routes: patch runner + single-file session export ─────────────
+//
+// Both answer only to this machine's own browser session (same fence as the
+// credentials route): loopback Host, no cross-site fetch, signed cookie.
+
+const TOOLKIT_DIR = fileURLToPath(new URL('.', import.meta.url))
+const PATCHES_DIR = join(TOOLKIT_DIR, 'patches')
+const SESSIONS_ROOT = join(homedir(), '.dsh', 'sessions')
+const PATCH_STATUS_ROUTE = '/api/dsh-toolkit/patches/status'
+const PATCH_RUN_ROUTE = '/api/dsh-toolkit/patches/run'
+const SESSION_EXPORT_ROUTE = '/api/dsh-toolkit/session/export'
+const PATCH_NAME_RE = /^[A-Za-z0-9._-]+\.(?:mjs|js|sh)$/
+const PATCH_TIMEOUT_MS = 120000
+const EXPORT_OUTPUT_CAP = 20000
+
+function toolkitSend(res, status, body) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(JSON.stringify(body))
+}
+
+async function readRequestJson(req) {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  const raw = Buffer.concat(chunks).toString('utf8')
+  return raw ? JSON.parse(raw) : {}
+}
+
+/** Every patch script this checkout ships. */
+async function listPatches() {
+  let names = []
+  try {
+    names = await readdir(PATCHES_DIR)
+  } catch {
+    return []
+  }
+  const scripts = names.filter((name) => PATCH_NAME_RE.test(name)).sort()
+  return Promise.all(
+    scripts.map(async (name) => {
+      const info = await stat(join(PATCHES_DIR, name))
+      return { name, bytes: info.size, mtime: info.mtimeMs }
+    }),
+  )
+}
+
+/**
+ * Run one patch script and report what it printed. Scripts are idempotent by
+ * contract (their header says so), so running twice is safe; the point of this
+ * endpoint is to re-apply them after a DSH upgrade without leaving the app.
+ */
+async function runPatch(name) {
+  if (!PATCH_NAME_RE.test(name)) throw new Error('invalid patch name')
+  const known = await listPatches()
+  if (!known.some((entry) => entry.name === name)) throw new Error(`unknown patch: ${name}`)
+  const file = join(PATCHES_DIR, name)
+  const command = name.endsWith('.sh')
+    ? { bin: '/bin/sh', args: [file] }
+    : { bin: process.execPath, args: [file] }
+  return await new Promise((resolve) => {
+    execFile(
+      command.bin,
+      command.args,
+      { cwd: TOOLKIT_DIR, timeout: PATCH_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: process.env },
+      (error, stdout, stderr) => {
+        resolve({
+          ok: !error,
+          exitCode: error && typeof error.code === 'number' ? error.code : error ? 1 : 0,
+          stdout: String(stdout || '').slice(-EXPORT_OUTPUT_CAP),
+          stderr: String(stderr || '').slice(-EXPORT_OUTPUT_CAP),
+          error: error ? String(error.message || error) : undefined,
+        })
+      },
+    )
+  })
+}
+
+/** Locate the persisted event log for one session id. */
+async function locateSessionFile(id) {
+  const wanted = new Set([id, `session-${id}`])
+  let homes = []
+  try {
+    homes = await readdir(SESSIONS_ROOT)
+  } catch {
+    return undefined
+  }
+  for (const home of homes) {
+    const homeDir = join(SESSIONS_ROOT, home)
+    let dirs = []
+    try {
+      dirs = await readdir(homeDir)
+    } catch {
+      continue
+    }
+    const hit = dirs.find((entry) => wanted.has(entry))
+    if (!hit) continue
+    const sessionDir = join(homeDir, hit)
+    let files = []
+    try {
+      files = await readdir(sessionDir)
+    } catch {
+      continue
+    }
+    const pick = files.find((f) => f.endsWith('.jsonl.zstd'))
+      || files.find((f) => f.endsWith('.jsonl.gz'))
+      || files.find((f) => f.endsWith('.jsonl'))
+    if (pick) return join(sessionDir, pick)
+  }
+  return undefined
+}
+
+/** The log is zstd today; keep gzip / plain readable for older profiles. */
+function decodeSessionBytes(raw) {
+  if (raw.length >= 4 && raw[0] === 0x28 && raw[1] === 0xb5 && raw[2] === 0x2f && raw[3] === 0xfd) {
+    return zstdDecompressSync(raw).toString('utf8')
+  }
+  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) return gunzipSync(raw).toString('utf8')
+  try {
+    return inflateSync(raw).toString('utf8')
+  } catch {
+    return raw.toString('utf8')
+  }
+}
+
+function parseSessionEvents(text) {
+  const events = []
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      events.push(JSON.parse(trimmed))
+    } catch {
+      // A torn final line is normal for a live session; skip it.
+    }
+  }
+  return events
+}
+
+function textOfContent(content) {
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (block && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+  }
+  return parts.join('\n\n').trim()
+}
+
+const ROLE_LABEL = { user: '用户', assistant: '助手', 'tool-call': '工具调用', 'tool-result': '工具结果' }
+
+function formatTime(time) {
+  if (!Number.isFinite(time)) return ''
+  try {
+    return new Date(time).toISOString().replace('T', ' ').slice(0, 19)
+  } catch {
+    return ''
+  }
+}
+
+/** One flat transcript: user / assistant text / tool calls / results. */
+function buildTranscript(events, options) {
+  const includeTools = !options || options.includeTools !== false
+  const includeReasoning = Boolean(options && options.includeReasoning)
+  const records = []
+  for (const event of events) {
+    const data = event.data || {}
+    if (event.type === 'user/message') {
+      const text = textOfContent(data.content)
+      if (text) records.push({ role: 'user', time: event.time, text })
+      continue
+    }
+    if (event.type === 'assistant/message') {
+      const message = data.message || {}
+      const content = Array.isArray(message.content) ? message.content : []
+      if (includeReasoning) {
+        const reasoning = content
+          .filter((block) => block && block.type === 'reasoning' && typeof block.text === 'string')
+          .map((block) => block.text)
+          .join('\n\n')
+          .trim()
+        if (reasoning) records.push({ role: 'reasoning', time: event.time, text: reasoning })
+      }
+      const text = textOfContent(content)
+      if (text) records.push({ role: 'assistant', time: event.time, text })
+      continue
+    }
+    if (event.type === 'tool/call' && includeTools) {
+      let parsed = data.arguments
+      try {
+        parsed = JSON.parse(data.arguments)
+      } catch {
+        // keep the raw string
+      }
+      records.push({ role: 'tool-call', time: event.time, name: data.name, input: parsed })
+      continue
+    }
+    if (event.type === 'tool/result' && includeTools) {
+      const text = textOfContent((data.message || {}).content)
+      if (text) records.push({ role: 'tool-result', time: event.time, text })
+    }
+  }
+  return records
+}
+
+function sessionMeta(events, fallbackId) {
+  const head = events.find((event) => event.type === 'session') || {}
+  const titleEvent = [...events].reverse().find((event) => event.type === 'session/title')
+  const title = titleEvent && titleEvent.data && titleEvent.data.title
+  return {
+    id: head.id || fallbackId,
+    cwd: head.cwd || '',
+    createdAt: head.createdAt,
+    title: typeof title === 'string' && title.trim() ? title.trim() : '未命名会话',
+  }
+}
+
+function fenceFor(text, lang) {
+  const body = String(text == null ? '' : text)
+  let fence = '```'
+  while (body.includes(fence)) fence += '`'
+  return `${fence}${lang || ''}\n${body}\n${fence}`
+}
+
+function buildExportMarkdown(events, meta) {
+  const records = buildTranscript(events, { includeTools: true })
+  const out = [`# ${meta.title}`, '']
+  out.push(`- 会话：\`${meta.id}\``)
+  if (meta.cwd) out.push(`- 工作目录：\`${meta.cwd}\``)
+  if (Number.isFinite(meta.createdAt)) out.push(`- 创建时间：${formatTime(meta.createdAt)}`)
+  out.push(`- 导出时间：${formatTime(Date.now())}`)
+  out.push(`- 记录数：${records.length}`, '', '---', '')
+  for (const record of records) {
+    if (record.role === 'tool-call') {
+      const input = typeof record.input === 'string' ? record.input : JSON.stringify(record.input, null, 2)
+      out.push('<details>', `<summary>工具调用：${record.name || 'unknown'}</summary>`, '', fenceFor(input, 'json'), '', '</details>', '')
+      continue
+    }
+    if (record.role === 'tool-result') {
+      out.push('<details>', '<summary>工具结果</summary>', '', fenceFor(record.text, 'text'), '', '</details>', '')
+      continue
+    }
+    if (record.role === 'reasoning') {
+      out.push('### 思考', '', record.text, '')
+      continue
+    }
+    out.push(`## ${ROLE_LABEL[record.role] || record.role}`, '', record.text, '')
+  }
+  return out.join('\n')
+}
+
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function buildExportHtml(events, meta) {
+  const records = buildTranscript(events, { includeTools: true })
+  const parts = []
+  for (const record of records) {
+    const time = formatTime(record.time)
+    if (record.role === 'tool-call') {
+      const input = typeof record.input === 'string' ? record.input : JSON.stringify(record.input, null, 2)
+      parts.push(
+        `<details class="tool"><summary>工具调用 · ${escapeHtml(record.name || 'unknown')}</summary><pre>${escapeHtml(input)}</pre></details>`,
+      )
+      continue
+    }
+    if (record.role === 'tool-result') {
+      parts.push(`<details class="tool"><summary>工具结果</summary><pre>${escapeHtml(record.text)}</pre></details>`)
+      continue
+    }
+    const kind = record.role === 'user' ? 'user' : record.role === 'assistant' ? 'assistant' : 'other'
+    parts.push(
+      `<section class="${kind}"><header><span>${escapeHtml(ROLE_LABEL[record.role] || record.role)}</span><time>${escapeHtml(time)}</time></header><div class="body">${escapeHtml(record.text).replace(/\n/g, '<br>')}</div></section>`,
+    )
+  }
+  const stamp = formatTime(Date.now())
+  return `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(meta.title)}</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;padding:24px;font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;max-width:900px;margin:0 auto;background:#fafafa;color:#1c1c1e}
+@media (prefers-color-scheme:dark){body{background:#141416;color:#e8e8ea}}
+h1{font-size:22px;margin:0 0 8px}
+.meta{font-size:12px;opacity:.62;margin-bottom:20px}
+.meta code{font-size:11px}
+section{border:1px solid rgba(128,128,128,.28);border-radius:10px;padding:10px 14px;margin:12px 0;background:rgba(128,128,128,.06)}
+section.user{border-left:3px solid #3b82f6}
+section.assistant{border-left:3px solid #22c55e}
+section header{display:flex;justify-content:space-between;font-size:12px;opacity:.7;margin-bottom:6px}
+.body{white-space:normal;word-break:break-word}
+details.tool{margin:8px 0 8px 12px;font-size:13px;opacity:.92}
+details.tool summary{cursor:pointer;opacity:.8}
+pre{white-space:pre-wrap;word-break:break-word;background:rgba(128,128,128,.12);padding:10px;border-radius:8px;overflow:auto;max-height:420px;font-size:12px}
+footer{margin-top:28px;font-size:11px;opacity:.5;text-align:center}
+</style></head><body>
+<h1>${escapeHtml(meta.title)}</h1>
+<div class="meta">会话 <code>${escapeHtml(meta.id)}</code>${meta.cwd ? ` · 工作目录 <code>${escapeHtml(meta.cwd)}</code>` : ''} · 导出于 ${escapeHtml(stamp)}</div>
+${parts.join('\n')}
+<footer>由 dsh-toolkit 导出 · ${escapeHtml(meta.id)}</footer>
+</body></html>`
+}
+
+function safeFileName(title) {
+  const cleaned = String(title || 'session').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim()
+  return (cleaned || 'session').slice(0, 80)
+}
+
+function patchesStatusRoute(req, res, secure) {
+  return (async () => {
+    try {
+      if (req.method !== 'GET') return toolkitSend(res, 405, { error: 'method not allowed' })
+      const { doc } = await loadCredentialsDocument()
+      if (!authenticated(req, doc, secure)) return toolkitSend(res, 401, { error: 'unauthorized' })
+      const patches = await listPatches()
+      toolkitSend(res, 200, { ok: true, dir: PATCHES_DIR, patches })
+    } catch (error) {
+      toolkitSend(res, 500, { ok: false, error: String((error && error.message) || error) })
+    }
+  })()
+}
+
+function patchesRunRoute(req, res, secure) {
+  return (async () => {
+    try {
+      if (req.method !== 'POST') return toolkitSend(res, 405, { error: 'method not allowed' })
+      const { doc } = await loadCredentialsDocument()
+      if (!authenticated(req, doc, secure)) return toolkitSend(res, 401, { error: 'unauthorized' })
+      const body = await readRequestJson(req)
+      const name = typeof body.name === 'string' ? body.name : ''
+      const result = await runPatch(name)
+      toolkitSend(res, 200, { ok: result.ok, name, ...result })
+    } catch (error) {
+      toolkitSend(res, 500, { ok: false, error: String((error && error.message) || error) })
+    }
+  })()
+}
+
+function sessionExportRoute(req, res, secure) {
+  return (async () => {
+    try {
+      if (req.method !== 'GET') return toolkitSend(res, 405, { error: 'method not allowed' })
+      const { doc } = await loadCredentialsDocument()
+      if (!authenticated(req, doc, secure)) return toolkitSend(res, 401, { error: 'unauthorized' })
+      const url = new URL(req.url || '/', 'http://localhost')
+      const id = url.searchParams.get('id') || ''
+      if (!/^[A-Za-z0-9._:-]{1,200}$/.test(id)) return toolkitSend(res, 400, { error: 'invalid session id' })
+      const format = (url.searchParams.get('format') || 'md').toLowerCase() === 'html' ? 'html' : 'md'
+      const file = await locateSessionFile(id)
+      if (!file) return toolkitSend(res, 404, { error: 'session not found', id })
+      const events = parseSessionEvents(decodeSessionBytes(await readFile(file)))
+      const meta = sessionMeta(events, id)
+      const body = format === 'html' ? buildExportHtml(events, meta) : buildExportMarkdown(events, meta)
+      const name = `${safeFileName(meta.title)}.${format}`
+      res.writeHead(200, {
+        'content-type': format === 'html' ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8',
+        'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'cache-control': 'no-store',
+      })
+      res.end(body)
+    } catch (error) {
+      toolkitSend(res, 500, { error: String((error && error.message) || error) })
+    }
+  })()
+}
+
+function applyToolkitRoutes(webCtx, secure) {
+  webCtx.effect(() => {
+    const disposers = [
+      webCtx.webServer.register({ kind: 'exact', path: PATCH_STATUS_ROUTE, handler: (req, res) => patchesStatusRoute(req, res, secure) }),
+      webCtx.webServer.register({ kind: 'exact', path: PATCH_RUN_ROUTE, handler: (req, res) => patchesRunRoute(req, res, secure) }),
+      webCtx.webServer.register({ kind: 'exact', path: SESSION_EXPORT_ROUTE, handler: (req, res) => sessionExportRoute(req, res, secure) }),
+    ]
+    return () => {
+      for (const dispose of disposers.splice(0)) {
+        try {
+          dispose()
+        } catch {
+          // teardown must not throw
+        }
+      }
+    }
+  }, 'dsh-toolkit: routes')
+}
 
 /** Restart routes, mounted only when a web server exists in this profile. */
 function applyRestart(outer, config) {
@@ -466,4 +857,7 @@ export function apply(ctx, config) {
     )
   })
   applyRestart(ctx, config)
+  ctx.inject(['webServer'], (inner) => {
+    applyToolkitRoutes(inner, inner.webServer?.protocol === 'https:')
+  })
 }
