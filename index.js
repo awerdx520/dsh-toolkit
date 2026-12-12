@@ -11,8 +11,8 @@
  * design (no method returns a secret), so revealing a value the owner already
  * stored on this machine needs one loopback-only route. See credentialsRoute().
  */
-import { readFile, readdir, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
@@ -188,6 +188,7 @@ const PATCHES_DIR = join(TOOLKIT_DIR, 'patches')
 const SESSIONS_ROOT = join(homedir(), '.dsh', 'sessions')
 const PATCH_STATUS_ROUTE = '/api/dsh-toolkit/patches/status'
 const PATCH_RUN_ROUTE = '/api/dsh-toolkit/patches/run'
+const USAGE_ROUTE = '/api/dsh-toolkit/usage'
 const SESSION_EXPORT_ROUTE = '/api/dsh-toolkit/session/export'
 const PATCH_NAME_RE = /^[A-Za-z0-9._-]+\.(?:mjs|js|sh)$/
 const PATCH_TIMEOUT_MS = 120000
@@ -548,12 +549,288 @@ function sessionExportRoute(req, res, secure) {
   })()
 }
 
+// ---------------------------------------------------------------------------
+// Usage ledger — the spend figures of the composer bar.
+//
+// The projections already carry model, context and token totals; spend is the
+// one figure the engine cannot supply because it keeps no price table. This
+// mounts one `llm/stream` middleware: every conversation request is watched
+// until its stream ends and its final `usage` chunk is appended to a local
+// ledger as TOKENS ONLY. Prices stay out of the ledger on purpose — they are
+// applied when the ledger is read, so updating a price re-prices history
+// instead of forking it.
+//
+// A model without a list price is reported as unpriced tokens, never guessed.
+// The ledger lives at ~/.dsh/dsh-toolkit/usage-ledger.jsonl.
+// ---------------------------------------------------------------------------
+const USAGE_LEDGER_VERSION = 1
+const DAY_MS = 24 * 3600 * 1000
+
+// DeepSeek list prices, CNY per million tokens, verified 2026-12 (peak hours are
+// Beijing workdays 09:00-12:00 and 14:00-18:00; every other hour is off-peak).
+// Keys are tried as `provider:model`, `provider:model-basename`, `model`,
+// `model-basename`, so a gateway route such as `deepseek/deepseek-flash` still
+// prices with the flash entry.
+const USAGE_PRICES = {
+  'deepseek-flash': {
+    currency: 'CNY',
+    peak: { hit: 0.04, miss: 2.0, out: 8.0 },
+    offpeak: { hit: 0.02, miss: 1.0, out: 4.0 },
+  },
+  'deepseek-v4-flash': {
+    currency: 'CNY',
+    peak: { hit: 0.04, miss: 2.0, out: 8.0 },
+    offpeak: { hit: 0.02, miss: 1.0, out: 4.0 },
+  },
+  'deepseek-v4-pro': {
+    currency: 'CNY',
+    peak: { hit: 0.30, miss: 9.0, out: 27.0 },
+    offpeak: { hit: 0.15, miss: 4.5, out: 13.5 },
+  },
+}
+
+let usageWriteChain = Promise.resolve()
+let usageWriteError = null
+
+function usageLedgerFile() {
+  return join(dshHome(), 'dsh-toolkit', 'usage-ledger.jsonl')
+}
+
+function usageCount(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+}
+
+function usageBasename(model) {
+  const text = String(model || '')
+  const cut = text.lastIndexOf('/')
+  return cut === -1 ? text : text.slice(cut + 1)
+}
+
+// modlens registers `modlens-<upstream>` providers (and `deepseek-modlens` for
+// the official route) that wrap the upstream model with a vision bridge. The
+// billed model is the upstream one, so pricing looks the wrapper back up.
+function usageUpstreamProvider(provider) {
+  if (typeof provider !== 'string') return provider
+  if (provider === 'deepseek-modlens') return 'deepseek-official'
+  if (provider.startsWith('modlens-')) return provider.slice('modlens-'.length)
+  return provider
+}
+
+function usageIsWrapper(provider) {
+  return typeof provider === 'string' && (/^modlens-/.test(provider) || provider === 'deepseek-modlens')
+}
+
+function usagePriceFor(provider, model) {
+  const upstream = usageUpstreamProvider(provider)
+  const base = usageBasename(model)
+  const candidates = [
+    `${provider}:${model}`,
+    `${provider}:${base}`,
+    `${upstream}:${model}`,
+    `${upstream}:${base}`,
+    String(model || ''),
+    base,
+  ]
+  for (const key of candidates) {
+    if (key && Object.hasOwn(USAGE_PRICES, key)) return USAGE_PRICES[key]
+  }
+  return null
+}
+
+function usagePeakLeg(date) {
+  const beijing = new Date(date.getTime() + 8 * 3600 * 1000)
+  const day = beijing.getUTCDay()
+  if (day === 0 || day === 6) return false
+  const minutes = beijing.getUTCHours() * 60 + beijing.getUTCMinutes()
+  return (minutes >= 9 * 60 && minutes < 12 * 60) || (minutes >= 14 * 60 && minutes < 18 * 60)
+}
+
+function usageCostOf(record) {
+  const price = usagePriceFor(record.p, record.m)
+  if (!price) return { cost: null, currency: 'CNY', unpricedTokens: record.i + record.r + record.w + record.o }
+  const leg = usagePeakLeg(new Date(record.t)) ? price.peak : price.offpeak
+  const cost = (record.r * leg.hit + (record.i + record.w) * leg.miss + record.o * leg.out) / 1e6
+  return { cost, currency: price.currency, unpricedTokens: 0 }
+}
+
+function emptyUsageBucket() {
+  return { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, unpricedTokens: 0 }
+}
+
+function addUsageToBucket(bucket, record) {
+  bucket.requests += 1
+  bucket.input += record.i
+  bucket.cacheRead += record.r
+  bucket.cacheWrite += record.w
+  bucket.output += record.o
+  const priced = usageCostOf(record)
+  bucket.unpricedTokens += priced.unpricedTokens
+  if (typeof priced.cost === 'number') bucket.cost += priced.cost
+}
+
+function aggregateUsage(records, filter) {
+  const bucket = emptyUsageBucket()
+  for (const record of records) {
+    if (filter(record)) addUsageToBucket(bucket, record)
+  }
+  return bucket
+}
+
+async function readUsageRecords() {
+  let text
+  try {
+    text = await readFile(usageLedgerFile(), 'utf8')
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return []
+    throw error
+  }
+  const records = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const parsed = JSON.parse(line)
+      const record = {
+        t: Number(parsed.t),
+        s: typeof parsed.s === 'string' ? parsed.s : '',
+        p: typeof parsed.p === 'string' ? parsed.p : '',
+        m: typeof parsed.m === 'string' ? parsed.m : '',
+        i: usageCount(parsed.i),
+        r: usageCount(parsed.r),
+        w: usageCount(parsed.w),
+        o: usageCount(parsed.o),
+      }
+      if (!Number.isFinite(record.t)) continue
+      records.push(record)
+    } catch {
+      // A torn line (crash mid-append) must not make the whole ledger unreadable.
+    }
+  }
+  records.sort((left, right) => left.t - right.t)
+  return usageCollapseTwins(records)
+}
+
+// A wrapper hop and its upstream hop can both reach the ledger: builds before
+// the `via` guard recorded each modlens call twice. Two rows for one billed
+// call would double every total, so a wrapper row collapses onto the upstream
+// row it mirrored; rows farther apart than the window stay separate requests.
+const USAGE_TWIN_WINDOW_MS = 3000
+
+function usageCollapseTwins(records) {
+  const kept = []
+  for (const record of records) {
+    let twin = -1
+    for (let index = kept.length - 1; index >= 0; index -= 1) {
+      const prior = kept[index]
+      if (record.t - prior.t > USAGE_TWIN_WINDOW_MS) break
+      if (prior.s !== record.s || prior.m !== record.m) continue
+      if (prior.i !== record.i || prior.r !== record.r || prior.w !== record.w || prior.o !== record.o) continue
+      if (prior.p === record.p) continue
+      if (usageUpstreamProvider(prior.p) !== usageUpstreamProvider(record.p)) continue
+      if (!usageIsWrapper(prior.p) && !usageIsWrapper(record.p)) continue
+      twin = index
+      break
+    }
+    if (twin === -1) {
+      kept.push(record)
+      continue
+    }
+    // Keep the upstream identity on screen; the wrapper adds nothing here.
+    if (usageIsWrapper(kept[twin].p) && !usageIsWrapper(record.p)) kept[twin] = record
+  }
+  return kept
+}
+
+function appendUsageRecord(record) {
+  usageWriteChain = usageWriteChain
+    .then(async () => {
+      await mkdir(dirname(usageLedgerFile()), { recursive: true })
+      await appendFile(usageLedgerFile(), `${JSON.stringify(record)}\n`, 'utf8')
+      usageWriteError = null
+    })
+    .catch((error) => {
+      usageWriteError = String((error && error.message) || error)
+    })
+  return usageWriteChain
+}
+
+/**
+ * Watches one conversation request and records its final usage chunk.
+ *
+ * The usage chunk is snapshotted (never referenced) because later chunks may
+ * reuse the same object; the last one wins, which matches the engine's own
+ * accounting. Streams without a session (one-shot auxiliary calls) are skipped.
+ */
+function usageMiddleware(options, next) {
+  const sessionId = options && options.sessionId
+  if (!sessionId) return next()
+  // A wrapper such as modlens re-enters `llm.stream` for its upstream route
+  // with `via` naming the wrapper it forwarded for. The upstream hop below
+  // already records the real billed call, so counting this hop too would
+  // double every wrapped request.
+  if (options && typeof options.via === 'string' && options.via) return next()
+  return (async function* () {
+    let latest = null
+    try {
+      for await (const chunk of next()) {
+        if (chunk && chunk.type === 'usage' && chunk.usage) latest = { ...chunk.usage }
+        yield chunk
+      }
+    } finally {
+      if (latest) {
+        void appendUsageRecord({
+          v: USAGE_LEDGER_VERSION,
+          t: Date.now(),
+          s: String(sessionId),
+          p: String(usageUpstreamProvider((options && options.provider) || '')),
+          m: String((options && options.model) || ''),
+          i: usageCount(latest.inputTokens),
+          r: usageCount(latest.cacheReadTokens),
+          w: usageCount(latest.cacheWriteTokens),
+          o: usageCount(latest.outputTokens),
+        })
+      }
+    }
+  })()
+}
+
+function usageRoute(req, res, secure) {
+  return (async () => {
+    try {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return toolkitSend(res, 405, { error: 'method not allowed' })
+      const { doc } = await loadCredentialsDocument()
+      if (!authenticated(req, doc, secure)) return toolkitSend(res, 401, { error: 'unauthorized' })
+      const url = new URL(req.url || '/', 'http://localhost')
+      const sessionId = (url.searchParams.get('session') || '').slice(0, 200)
+      const records = await readUsageRecords()
+      const now = Date.now()
+      const startOfToday = new Date(now)
+      startOfToday.setHours(0, 0, 0, 0)
+      const todayStart = startOfToday.getTime()
+      const monthStart = now - 30 * DAY_MS
+      toolkitSend(res, 200, {
+        ok: true,
+        currency: 'CNY',
+        records: records.length,
+        writeError: usageWriteError,
+        session: aggregateUsage(records, (record) => sessionId !== '' && record.s === sessionId),
+        today: aggregateUsage(records, (record) => record.t >= todayStart),
+        month: aggregateUsage(records, (record) => record.t >= monthStart),
+        total: aggregateUsage(records, () => true),
+      })
+    } catch (error) {
+      toolkitSend(res, 500, { error: String((error && error.message) || error) })
+    }
+  })()
+}
+
 function applyToolkitRoutes(webCtx, secure) {
   webCtx.effect(() => {
     const disposers = [
       webCtx.webServer.register({ kind: 'exact', path: PATCH_STATUS_ROUTE, handler: (req, res) => patchesStatusRoute(req, res, secure) }),
       webCtx.webServer.register({ kind: 'exact', path: PATCH_RUN_ROUTE, handler: (req, res) => patchesRunRoute(req, res, secure) }),
       webCtx.webServer.register({ kind: 'exact', path: SESSION_EXPORT_ROUTE, handler: (req, res) => sessionExportRoute(req, res, secure) }),
+      webCtx.webServer.register({ kind: 'exact', path: USAGE_ROUTE, handler: (req, res) => usageRoute(req, res, secure) }),
     ]
     return () => {
       for (const dispose of disposers.splice(0)) {
@@ -965,6 +1242,16 @@ export function apply(ctx, config) {
   })
   applyRestart(ctx, config)
   applyWslNotify(ctx)
+
+  // Usage ledger: only conversation requests carry a session id, and only they
+  // are billed to a session. Registered synchronously so the first turn after a
+  // reload is already recorded.
+  ctx.effect(() => {
+    const off = ctx.on('llm/stream', usageMiddleware)
+    return () => {
+      if (typeof off === 'function') off()
+    }
+  }, 'dsh-toolkit: usage ledger')
   ctx.inject(['webServer'], (inner) => {
     applyToolkitRoutes(inner, inner.webServer?.protocol === 'https:')
   })

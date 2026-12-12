@@ -143,6 +143,12 @@ window.__ModuleLoader__.load({
         hintKey: 'feature.diagnostics.hint',
         defaultEnabled: true,
       },
+      {
+        id: 'bottom-info',
+        labelKey: 'feature.bottom-info.label',
+        hintKey: 'feature.bottom-info.hint',
+        defaultEnabled: true,
+      },
     ]
 
     // -----------------------------------------------------------------
@@ -501,6 +507,7 @@ window.__ModuleLoader__.load({
             )
           }),
         ),
+        h(BottomInfoSection, { tr }),
         h(ToolkitFeatureSections, { state, tr }),
         h(NotifySection, { tr }),
         h('div', { style: { fontSize: 11, color: T.caption, fontFamily: T.fontCode } }, tr('settings.storage')),
@@ -1047,6 +1054,7 @@ window.__ModuleLoader__.load({
       '.dsh-cred-btn-del:hover:not(:disabled) { color: var(--dsw-alias-state-warn-primary); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 45%, transparent); opacity: 1 !important; }',
       '.dsh-cred-btn-del:active:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 22%, transparent); }',
       '.dsh-cred-btn-eye:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }',
+      '.dsh-cred-btn-rename:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-state-business-primary, #3b82f6); }',
     ].join('\n')
     function ensureCredStyles() {
       if (typeof document === 'undefined' || document.getElementById('dsh-cred-css')) return
@@ -1071,6 +1079,11 @@ window.__ModuleLoader__.load({
       return h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' },
         h('path', { d: 'M18 6L6 18M6 6l12 12' }))
     }
+    function credPencilIcon() {
+      return h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z' }),
+        h('path', { d: 'M15 5l4 4' }))
+    }
 
     function credBadge(ok, text, title) {
       return h('span', {
@@ -1081,6 +1094,22 @@ window.__ModuleLoader__.load({
           background: ok ? 'color-mix(in srgb, ' + T.success + ' 12%, transparent)' : 'color-mix(in srgb, ' + T.warn + ' 12%, transparent)', color: ok ? T.success : T.warnLabel,
         },
       }, text)
+    }
+
+    // Every reference name the settings text mentions as ${credential:NAME}.
+    // Kept separate from credDiscover so a rename can ask whether the old name
+    // is still referenced in settings after the store no longer holds it.
+    async function credSettingsRefs(ctxRef) {
+      const out = new Set()
+      try {
+        const remote = ctxRef && ctxRef.remote
+        const desc = remote && remote.settings ? await remote.settings.describe() : null
+        const text = JSON.stringify(desc || {})
+        const re = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
+        let m
+        while ((m = re.exec(text)) !== null) out.add(m[1])
+      } catch (_) { /* describe is best effort */ }
+      return out
     }
 
     async function credDiscover(tr, ctxRef) {
@@ -1096,14 +1125,7 @@ window.__ModuleLoader__.load({
           if (Array.isArray(data.refs)) data.refs.forEach((n) => { if (CRED_NAME_RE.test(String(n))) out.add(String(n)) })
         }
       } catch (_) { /* listing is best effort */ }
-      try {
-        const remote = ctxRef && ctxRef.remote
-        const desc = remote && remote.settings ? await remote.settings.describe() : null
-        const text = JSON.stringify(desc || {})
-        const re = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
-        let m
-        while ((m = re.exec(text)) !== null) out.add(m[1])
-      } catch (_) { /* describe is best effort */ }
+      ;(await credSettingsRefs(ctxRef)).forEach((n) => out.add(n))
       return [...out].sort()
     }
 
@@ -1112,6 +1134,10 @@ window.__ModuleLoader__.load({
       const [refs, setRefs] = useState([])
       const [infos, setInfos] = useState({})
       const [edits, setEdits] = useState({})
+      // renames[ref] holds the draft name while a row is in rename mode; the
+      // key stays the OLD name until the rename actually commits, so a failed
+      // commit leaves the editor open on the original row.
+      const [renames, setRenames] = useState({})
       const [busy, setBusy] = useState({})
       const [reveals, setReveals] = useState({})
       const [revealBusy, setRevealBusy] = useState({})
@@ -1235,6 +1261,73 @@ window.__ModuleLoader__.load({
         finally { setRevealBusy((b) => { const next = { ...b }; delete next[ref]; return next }) }
       }
 
+      // ---- Rename ----------------------------------------------------
+      // A rename moves the reference, not just the label: a stored value is
+      // read through the loopback reveal route, written under the new name via
+      // the engine's write-only Remote, then removed from the old name. The
+      // two writes are compensated on failure so a half-rename cannot leave
+      // the secret duplicated under both names.
+      function startRename(ref) {
+        if (busy[ref]) return
+        setMsg('')
+        setRenames((m) => ({ ...m, [ref]: ref }))
+      }
+
+      function cancelRename(ref) {
+        setRenames((m) => { const next = { ...m }; delete next[ref]; return next })
+      }
+
+      const rename = useCallback(async (oldRef) => {
+        if (busy[oldRef]) return
+        const raw = (renames[oldRef] || '').trim()
+        if (raw === oldRef) { cancelRename(oldRef); return }
+        if (!CRED_NAME_RE.test(raw)) { setMsg(tr('cred.error') + ': ' + tr('cred.badName')); return }
+        if (refs.includes(raw)) { setMsg(tr('cred.error') + ': ' + tr('cred.nameExists') + ': ' + raw); return }
+        const info = infos[oldRef] || {}
+        if (info.configured && info.writable === false) {
+          setMsg(tr('cred.error') + ': ' + tr('cred.readonly') + ': ' + oldRef)
+          return
+        }
+        setBusyFor(oldRef, true); setMsg('')
+        let migrated = false
+        try {
+          if (info.configured) {
+            let value = reveals[oldRef]
+            if (value == null) {
+              const resp = await fetch(CRED_REVEAL_ROUTE, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ ref: oldRef }),
+              })
+              const data = await resp.json().catch(() => ({}))
+              if (!resp.ok || typeof data.value !== 'string') throw new Error(data.error || tr('cred.revealError'))
+              value = data.value
+            }
+            await SVC.remote.credentials.set(raw, value)
+            migrated = true
+            await SVC.remote.credentials.unset(oldRef)
+          }
+          // Keep a name that was only added on this page visible under its new
+          // spelling; a name that came from settings stays a settings concern.
+          const manualList = credReadManual().map((n) => (n === oldRef ? raw : n))
+          if (!manualList.includes(raw)) manualList.push(raw)
+          credWriteManual([...new Set(manualList)])
+          cancelRename(oldRef)
+          setEdits((e) => { const next = { ...e }; delete next[oldRef]; return next })
+          setReveals((r) => { const next = { ...r }; delete next[oldRef]; return next })
+          const referenced = await credSettingsRefs(SVC)
+          const next = await credDiscover(tr, SVC)
+          setRefs(next)
+          await describeRefs(next)
+          setMsg((referenced.has(oldRef) ? tr('cred.renamedReferenced') : tr('cred.renamed')) + ': ' + oldRef + ' → ' + raw)
+        } catch (e) {
+          // Compensate: the old value was already copied under the new name,
+          // so remove the copy rather than leave the secret duplicated.
+          if (migrated) { try { await SVC.remote.credentials.unset(raw) } catch (_) { /* keep the copy instead of losing both */ } }
+          setMsg(tr('cred.error') + ': ' + (e && e.message ? e.message : String(e)))
+        } finally { setBusyFor(oldRef, false) }
+      }, [renames, refs, infos, reveals, busy, describeRefs, tr])
+
       function addManual() {
         const name = manual.trim()
         if (!CRED_NAME_RE.test(name)) { setMsg(tr('cred.error') + ': ' + tr('cred.badName')); return }
@@ -1274,16 +1367,47 @@ window.__ModuleLoader__.load({
             // shows (or no reveal is up at all), so clicking into the field to
             // select the plaintext does not light up "save" for an unchanged value.
             const dirty = editing && (edits[ref] || '').length > 0 && (shown == null || edits[ref] !== shown)
+            // renames[ref] holds the draft name while this row is in rename
+            // mode; the key of the draft stays the old name until commit.
+            const renaming = renames[ref] !== undefined
             return h('div', {
               key: ref,
               style: { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid ' + T.border },
             },
               h('span', { style: CRED_DASH }, '-'),
-              // Fixed 200px name column: every row's badge/input columns line
-              // up. Long names ellipsize (full name in the tooltip); the
-              // 120px floor only kicks in when the row genuinely runs out of
-              // width (flex-shrink), e.g. a narrow panel.
-              h('code', { title: ref, style: { fontSize: 13, flex: '0 1 200px', minWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: T.text } }, ref),
+              // Fixed width name column so every row's badge and value
+              // columns line up. Long names ellipsize (full name in the
+              // tooltip). In rename mode the code element swaps for an input
+              // seeded with the old name; the pencil starts the session, ✓
+              // commits, × cancels.
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 2, flex: '0 1 240px', minWidth: 150 } },
+                renaming
+                  ? h('input', {
+                    autoFocus: true,
+                    value: renames[ref],
+                    placeholder: tr('cred.namePh'),
+                    style: { ...CRED_INPUT, flex: 1, minWidth: 90, fontFamily: 'ui-monospace, monospace' },
+                    onChange: (e) => setRenames((m) => ({ ...m, [ref]: e.target.value })),
+                    onKeyDown: (e) => {
+                      if (e.key === 'Enter') rename(ref)
+                      else if (e.key === 'Escape') cancelRename(ref)
+                    },
+                  })
+                  : h('code', { title: ref, style: { fontSize: 13, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: T.text } }, ref),
+                h('button', {
+                  title: renaming ? tr('cred.renameCancel') : tr('cred.rename'),
+                  disabled: !!busy[ref],
+                  onClick: () => (renaming ? cancelRename(ref) : startRename(ref)),
+                  className: 'dsh-cred-btn dsh-cred-btn-rename',
+                  style: { width: 24, height: 24, border: 'none', borderRadius: 6, background: 'transparent', color: renaming ? T.warnLabel : T.secondary, cursor: busy[ref] ? 'default' : 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, flexShrink: 0, opacity: busy[ref] ? 0.4 : 1 },
+                }, renaming ? credCrossIcon() : credPencilIcon()),
+                renaming ? h('button', {
+                  title: tr('cred.renameSave'),
+                  disabled: !!busy[ref],
+                  onClick: () => rename(ref),
+                  className: 'dsh-cred-btn dsh-cred-btn-ok',
+                  style: { ...CRED_ICON_BTN, width: 26, height: 24, border: 'none', opacity: busy[ref] ? 0.5 : 1, cursor: busy[ref] ? 'default' : 'pointer' },
+                }, busy[ref] ? '...' : credCheckIcon()) : null),
               // Fixed badge text keeps the row width stable across saves; the
               // source (file / env / .env) moves into the hover tooltip.
               configured ? credBadge(true, tr('cred.configured'), info.source ? tr('cred.source') + ': ' + info.source : undefined) : credBadge(false, tr('cred.notConfigured')),
@@ -4990,10 +5114,10 @@ return module.exports;
       'dock.section.sessions': '活动会话',
       'dock.section.jobs': '后台命令',
       'feature.credentials.label': '凭据设置',
-      'feature.credentials.hint': '在设置页提供「凭据」页签：列出设置里引用的密钥、查看已存明文、写入与删除。',
+      'feature.credentials.hint': '在设置页提供「凭据」页签：列出设置里引用的密钥、查看已存明文、写入、重命名与删除。',
       'cred.nav': '凭据',
       'cred.title': '凭据',
-      'cred.desc': '管理设置中 ${credential:名称} 引用的密钥值。点输入框直接编辑，小眼睛查看已存明文，行尾 ✓ 保存、× 删除；改动即时生效，标题旁可手动刷新。',
+      'cred.desc': '管理设置中 ${credential:名称} 引用的密钥值。点输入框直接编辑，小眼睛查看已存明文，行尾 ✓ 保存、× 删除、铅笔重命名；改动即时生效，标题旁可手动刷新。',
       'cred.value': '新值',
       'cred.save': '保存',
       'cred.unset': '删除',
@@ -5013,6 +5137,13 @@ return module.exports;
       'cred.badName': '只能使用字母、数字、下划线，且以字母或下划线开头。',
       'cred.manual': '添加引用',
       'cred.manualHint': '凭据名称，例如 DS_TOKEN',
+      'cred.rename': '重命名',
+      'cred.renameSave': '保存名称',
+      'cred.renameCancel': '取消重命名',
+      'cred.renamed': '已重命名',
+      'cred.renamedReferenced': '已重命名（旧名称仍被设置引用，请同步修改设置里的引用）',
+      'cred.nameExists': '该名称已存在',
+      'cred.namePh': '新名称',
       'feature.diagrams.label': '图与流程图',
       'feature.diagrams.hint': '对话里的 ```plot 画函数曲线（可缩放拖拽）、```flow 画流程/架构图（自动分层、点击高亮），另有 ```sequence 时序、```tree 树形、```er 实体关系、```gantt 甘特四种围栏。',
       'feature.jobs-monitor.label': '后台任务监控',
@@ -5066,6 +5197,32 @@ return module.exports;
       'menu.tagSet': '设置会话标签…',
       'menu.tagEdit': '修改会话标签…',
       'menu.tagClear': '清除会话标签',
+      'feature.bottom-info.label': '底部信息栏',
+      'feature.bottom-info.hint': '把输入框下方那行统计换成自己的：服务商与模型、上下文占用、token 与缓存命中、本会话/今日/近 30 天/累计花费、速度与耗时。点击信息栏切换简洁/完整，本地网关的模型也显示真实模型名。',
+      'bi.modelUnknown': '未知模型',
+      'bi.vision': '视觉',
+      'bi.field.model': '服务商与模型',
+      'bi.field.context': '上下文占用',
+      'bi.field.tokens': '输入 / 输出 token',
+      'bi.field.cache': '缓存命中率',
+      'bi.field.sessionCost': '本会话花费',
+      'bi.field.todayCost': '今日花费',
+      'bi.field.monthCost': '近 30 天花费',
+      'bi.field.totalCost': '累计花费',
+      'bi.field.speed': '输出速度',
+      'bi.field.ttft': '首字延迟',
+      'bi.field.llmTime': '模型耗时',
+      'bi.field.toolTime': '工具耗时',
+      'bi.field.turnsSteps': '轮次 / 步数',
+      'bi.field.clock': '当前时间',
+      'bi.short.todayCost': 'today ',
+      'bi.short.monthCost': '30d ',
+      'bi.short.totalCost': 'all ',
+      'bi.settings.title': '底部信息栏',
+      'bi.settings.intro': '勾选要显示的字段；「完整」模式下全部显示，简洁模式只显示前 6 项。花费按本机账本与模型挂牌价估算，未定价的模型只记 token 不计价。',
+      'bi.settings.full': '默认完整模式（可换行）',
+      'bi.toggle': '点击切换简洁 / 完整',
+      'bi.unpriced': '含未定价 token',
     }
     const EN = {
       'section.label': 'Toolkit',
@@ -5117,10 +5274,10 @@ return module.exports;
       'dock.section.sessions': 'Active sessions',
       'dock.section.jobs': 'Background jobs',
       'feature.credentials.label': 'Credentials',
-      'feature.credentials.hint': 'Adds a Credentials tab to Settings: list the secret references your settings use, reveal a stored value, write or remove one.',
+      'feature.credentials.hint': 'Adds a Credentials tab to Settings: list the secret references your settings use, reveal a stored value, write, rename or remove one.',
       'cred.nav': 'Credentials',
       'cred.title': 'Credentials',
-      'cred.desc': 'Manage secret values referenced as ${credential:NAME} in settings. Click the input to edit, the eye to reveal the stored value, the check to save and the cross to remove; Refresh re-reads everything.',
+      'cred.desc': 'Manage secret values referenced as ${credential:NAME} in settings. Click the input to edit, the eye to reveal the stored value, the check to save, the cross to remove and the pencil to rename; Refresh re-reads everything.',
       'cred.value': 'New value',
       'cred.save': 'Save',
       'cred.unset': 'Remove',
@@ -5140,6 +5297,13 @@ return module.exports;
       'cred.badName': 'Use letters, digits and underscores, starting with a letter or underscore.',
       'cred.manual': 'Add reference',
       'cred.manualHint': 'Reference name, e.g. DS_TOKEN',
+      'cred.rename': 'Rename',
+      'cred.renameSave': 'Save name',
+      'cred.renameCancel': 'Cancel rename',
+      'cred.renamed': 'Renamed',
+      'cred.renamedReferenced': 'Renamed (the old name is still referenced by settings — update those references)',
+      'cred.nameExists': 'Name already exists',
+      'cred.namePh': 'New name',
       'feature.diagrams.label': 'Charts & diagrams',
       'feature.diagrams.hint': 'Interactive ```plot charts (zoom and drag), ```flow diagrams (auto layered, click to highlight), plus ```sequence, ```tree, ```er and ```gantt fences inside chat.',
       'feature.jobs-monitor.label': 'Background jobs monitor',
@@ -5193,6 +5357,32 @@ return module.exports;
       'menu.tagSet': 'Set session tag…',
       'menu.tagEdit': 'Edit session tag…',
       'menu.tagClear': 'Clear session tag',
+      'feature.bottom-info.label': 'Bottom info bar',
+      'feature.bottom-info.hint': 'Replaces the stats row under the composer with provider/model, context usage, tokens and cache hits, session/today/last-30-days/all-time spend, speed and timings. Click the bar to toggle compact/full; a local gateway route shows its real model name.',
+      'bi.modelUnknown': 'unknown model',
+      'bi.vision': 'vision',
+      'bi.field.model': 'Provider and model',
+      'bi.field.context': 'Context usage',
+      'bi.field.tokens': 'Input / output tokens',
+      'bi.field.cache': 'Cache hit rate',
+      'bi.field.sessionCost': 'Session spend',
+      'bi.field.todayCost': 'Today spend',
+      'bi.field.monthCost': 'Last 30 days spend',
+      'bi.field.totalCost': 'All-time spend',
+      'bi.field.speed': 'Output speed',
+      'bi.field.ttft': 'Time to first token',
+      'bi.field.llmTime': 'Model time',
+      'bi.field.toolTime': 'Tool time',
+      'bi.field.turnsSteps': 'Turns / steps',
+      'bi.field.clock': 'Clock',
+      'bi.short.todayCost': 'today ',
+      'bi.short.monthCost': '30d ',
+      'bi.short.totalCost': 'all ',
+      'bi.settings.title': 'Bottom info bar',
+      'bi.settings.intro': 'Pick the fields to show; full mode shows them all, compact keeps the first six. Spend is estimated from this machine ledger and list prices, and an unpriced model records tokens without a price.',
+      'bi.settings.full': 'Full mode by default (wraps)',
+      'bi.toggle': 'Click to toggle compact / full',
+      'bi.unpriced': 'includes unpriced tokens',
     }
 
     // -----------------------------------------------------------------
@@ -6048,6 +6238,501 @@ return module.exports;
     }
 
     // -----------------------------------------------------------------
+    // Bottom info bar — the composer dock row.
+    //
+    // Replaces the engine's native stats row (priority 0) with one that also
+    // covers routes the engine has no account data for: every number comes from
+    // the session projections, and the spend figures come from the host-side
+    // usage ledger (/api/dsh-toolkit/usage), so a local gateway route shows its
+    // real model name and its list-price cost instead of "unsupported".
+    // -----------------------------------------------------------------
+    const BOTTOM_INFO_DENSITY_KEY = 'dsh-toolkit.bottom-info.density.v1'
+    const BOTTOM_INFO_FIELDS_KEY = 'dsh-toolkit.bottom-info.fields.v1'
+    const BOTTOM_INFO_USAGE_ROUTE = '/api/dsh-toolkit/usage'
+
+    const BOTTOM_INFO_FIELDS = [
+      { id: 'model', labelKey: 'bi.field.model' },
+      { id: 'context', labelKey: 'bi.field.context' },
+      { id: 'tokens', labelKey: 'bi.field.tokens' },
+      { id: 'cache', labelKey: 'bi.field.cache' },
+      { id: 'sessionCost', labelKey: 'bi.field.sessionCost' },
+      { id: 'todayCost', labelKey: 'bi.field.todayCost' },
+      { id: 'monthCost', labelKey: 'bi.field.monthCost' },
+      { id: 'totalCost', labelKey: 'bi.field.totalCost' },
+      { id: 'speed', labelKey: 'bi.field.speed' },
+      { id: 'ttft', labelKey: 'bi.field.ttft' },
+      { id: 'llmTime', labelKey: 'bi.field.llmTime' },
+      { id: 'toolTime', labelKey: 'bi.field.toolTime' },
+      { id: 'turnsSteps', labelKey: 'bi.field.turnsSteps' },
+      { id: 'clock', labelKey: 'bi.field.clock' },
+    ]
+
+    // Compact mode keeps the row short: only the first six enabled fields show.
+    const BOTTOM_INFO_COMPACT_LIMIT = 6
+
+    const BOTTOM_INFO_DEFAULT_FIELDS = Object.freeze({
+      model: true,
+      context: true,
+      tokens: true,
+      cache: true,
+      sessionCost: true,
+      todayCost: false,
+      monthCost: false,
+      totalCost: false,
+      speed: true,
+      ttft: false,
+      llmTime: false,
+      toolTime: false,
+      turnsSteps: false,
+      clock: true,
+    })
+
+    const bottomInfoWatchers = new Set()
+
+    function readBottomDensity() {
+      const raw = readStore(BOTTOM_INFO_DENSITY_KEY, 'compact')
+      return raw === 'full' ? 'full' : 'compact'
+    }
+
+    function writeBottomDensity(next) {
+      writeStore(BOTTOM_INFO_DENSITY_KEY, next === 'full' ? 'full' : 'compact')
+      for (const watcher of [...bottomInfoWatchers]) {
+        try {
+          watcher()
+        } catch {
+          // One dead watcher must not block the writer.
+        }
+      }
+    }
+
+    function readBottomFields() {
+      const stored = readStore(BOTTOM_INFO_FIELDS_KEY, null)
+      const out = {}
+      for (const field of BOTTOM_INFO_FIELDS) {
+        out[field.id] =
+          stored && typeof stored[field.id] === 'boolean'
+            ? stored[field.id]
+            : Boolean(BOTTOM_INFO_DEFAULT_FIELDS[field.id])
+      }
+      return out
+    }
+
+    function writeBottomFields(next) {
+      writeStore(BOTTOM_INFO_FIELDS_KEY, next)
+      for (const watcher of [...bottomInfoWatchers]) {
+        try {
+          watcher()
+        } catch {
+          // One dead watcher must not block the writer.
+        }
+      }
+    }
+
+    function bottomInfoCount(value) {
+      const n = Number(value)
+      return Number.isFinite(n) && n > 0 ? n : 0
+    }
+
+    function compactTokens(value) {
+      const n = bottomInfoCount(value)
+      if (n < 1000) return String(Math.round(n))
+      if (n < 1e6) return `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}k`
+      return `${(n / 1e6).toFixed(2)}M`
+    }
+
+    function moneyText(cost, currency) {
+      if (typeof cost !== 'number' || !Number.isFinite(cost)) return ''
+      const symbol = currency === 'USD' ? '$' : '￥'
+      if (cost === 0) return `${symbol}0`
+      if (cost < 0.0001) return `<${symbol}0.0001`
+      if (cost < 0.01) return `${symbol}${cost.toFixed(4)}`
+      if (cost < 1) return `${symbol}${cost.toFixed(3)}`
+      if (cost < 100) return `${symbol}${cost.toFixed(2)}`
+      return `${symbol}${cost.toFixed(1)}`
+    }
+
+    function durationText(ms) {
+      const n = bottomInfoCount(ms)
+      if (n === 0) return ''
+      if (n < 1000) return `${Math.round(n)}ms`
+      if (n < 60000) return `${(n / 1000).toFixed(1)}s`
+      if (n < 3600000) return `${Math.floor(n / 60000)}m${Math.round((n % 60000) / 1000)}s`
+      return `${Math.floor(n / 3600000)}h${Math.round((n % 3600000) / 60000)}m`
+    }
+
+    function clockText(now) {
+      const d = new Date(now)
+      const pad = (n) => String(n).padStart(2, '0')
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    }
+
+    // modlens wraps a text-only model in a vision bridge: it registers a
+    // `modlens-<upstream>` (or `deepseek-modlens`) provider whose display names
+    // carry a " (modlens vision)" suffix, while the billed model stays the
+    // upstream one. The bar shows the underlying model and keeps a compact
+    // "vision" marker for the extra layer.
+    const MODLENS_NAME_SUFFIX = /\s*\(modlens vision\)\s*$/i
+    function bottomInfoName(value) {
+      return typeof value === 'string' ? value.replace(MODLENS_NAME_SUFFIX, '') : ''
+    }
+    function bottomInfoVision(rawProvider, rawModelName) {
+      if (typeof rawProvider === 'string' && (/^modlens-/.test(rawProvider) || rawProvider === 'deepseek-modlens')) return true
+      return typeof rawModelName === 'string' && MODLENS_NAME_SUFFIX.test(rawModelName)
+    }
+
+    // Model resolution mirrors the native stats row: the provider's display
+    // name and the model's display name from the model directory, with both
+    // raw ids as the fallback so a gateway route still shows something real.
+    function bottomInfoModel(ctx, sessionId) {
+      try {
+        if (!ctx || typeof ctx.get !== 'function' || !sessionId) return null
+        const service = ctx.get('modelDirectories')
+        if (!service || typeof service.directoryFor !== 'function') return null
+        const directory = service.directoryFor(sessionId)
+        const snapshot = directory && directory.store && directory.store.getSnapshot()
+        if (!snapshot || !snapshot.current) return null
+        const provider = snapshot.current.provider
+        const model = snapshot.current.model
+        const group = Array.isArray(snapshot.groups) ? snapshot.groups.find((entry) => entry.id === provider) : undefined
+        const modelEntry = group && Array.isArray(group.models) ? group.models.find((entry) => entry.id === model) : undefined
+        const rawProviderName = (group && group.name) || provider || ''
+        const rawModelName = (modelEntry && modelEntry.name) || model || ''
+        return {
+          provider,
+          model,
+          providerDisplay: bottomInfoName(rawProviderName),
+          modelDisplay: bottomInfoName(rawModelName),
+          vision: bottomInfoVision(provider, rawModelName),
+        }
+      } catch {
+        return null
+      }
+    }
+
+    function contextOccupancy(pressure) {
+      if (!pressure) return null
+      const usedTokens = pressure.projectedTokens != null ? pressure.projectedTokens : pressure.pressureTokens
+      const contextWindow = pressure.contextWindow
+      if (usedTokens == null || contextWindow == null || !(contextWindow > 0)) return null
+      const percent = Math.min(100, Math.round((usedTokens / contextWindow) * 100))
+      if (!Number.isFinite(percent)) return null
+      return { percent, usedTokens, contextWindow }
+    }
+
+    function BottomInfoRing({ percent }) {
+      const clamped = Math.max(0, Math.min(100, percent || 0))
+      const color =
+        clamped >= 85
+          ? 'var(--dsw-alias-state-error-primary, #ff4d4f)'
+          : clamped >= 60
+            ? 'var(--dsw-alias-state-warning-primary, #faad14)'
+            : 'var(--dsw-alias-state-success-primary, #52c41a)'
+      return h('span', {
+        style: {
+          display: 'inline-block',
+          width: 11,
+          height: 11,
+          flex: '0 0 auto',
+          borderRadius: '50%',
+          background: `conic-gradient(${color} ${clamped}%, var(--dsw-alias-fill-l2, rgba(128,128,128,.28)) 0)`,
+          WebkitMask:
+            'radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px))',
+          mask: 'radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px))',
+        },
+      })
+    }
+
+    // Spend is the one figure the projections cannot supply: ask the host ledger
+    // once per turn (debounced) and keep the last answer while the next lands.
+    function useSessionUsage(sessionId, revision) {
+      const [usage, setUsage] = useState(null)
+      useEffect(() => {
+        if (!sessionId) {
+          setUsage(null)
+          return undefined
+        }
+        let cancelled = false
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        const timer = setTimeout(() => {
+          fetch(`${BOTTOM_INFO_USAGE_ROUTE}?session=${encodeURIComponent(sessionId)}`, {
+            credentials: 'same-origin',
+            signal: controller ? controller.signal : undefined,
+          })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+              if (!cancelled && data && data.ok) setUsage(data)
+            })
+            .catch(() => {
+              // Ledger unavailable: the other fields keep the row useful.
+            })
+        }, 350)
+        return () => {
+          cancelled = true
+          clearTimeout(timer)
+          if (controller) controller.abort()
+        }
+      }, [sessionId, revision])
+      return usage
+    }
+
+    function BottomInfoBar(props) {
+      const tr = typeof props.t === 'function' ? props.t : (key) => key
+      const stats = props.useProjection ? props.useProjection('sessionStats') : undefined
+      const tokenUsage = props.useProjection ? props.useProjection('tokenUsage') : undefined
+      const pressure = props.useProjection ? props.useProjection('contextPressure') : undefined
+      const [density, setDensity] = useState(readBottomDensity)
+      const [fields, setFields] = useState(readBottomFields)
+      const [now, setNow] = useState(() => Date.now())
+
+      useEffect(() => {
+        const sync = () => {
+          setDensity(readBottomDensity())
+          setFields(readBottomFields())
+        }
+        bottomInfoWatchers.add(sync)
+        return () => {
+          bottomInfoWatchers.delete(sync)
+        }
+      }, [])
+
+      useEffect(() => {
+        const timer = setInterval(() => setNow(Date.now()), 1000)
+        return () => clearInterval(timer)
+      }, [])
+
+      const sessionId =
+        props.sessionId ||
+        (props.session && props.session.sessionId) ||
+        (() => {
+          try {
+            return SVC && SVC.sessions && SVC.sessions.list.getSnapshot().current
+          } catch {
+            return undefined
+          }
+        })()
+
+      const revision = stats ? `${bottomInfoCount(stats.turns)}:${bottomInfoCount(stats.steps)}:${bottomInfoCount(tokenUsage && tokenUsage.outputTokens)}` : ''
+      const remote = useSessionUsage(sessionId, revision)
+      const models = bottomInfoModel(SVC, sessionId)
+      const occupancy = contextOccupancy(pressure)
+
+      const billedInput = tokenUsage
+        ? bottomInfoCount(tokenUsage.uncachedInputTokens) +
+          bottomInfoCount(tokenUsage.cacheReadTokens) +
+          bottomInfoCount(tokenUsage.cacheWriteTokens)
+        : 0
+      const outputTokens = bottomInfoCount(tokenUsage && tokenUsage.outputTokens)
+      const cacheRead = bottomInfoCount(tokenUsage && tokenUsage.cacheReadTokens)
+      const cachePercent = billedInput > 0 ? Math.round((cacheRead / billedInput) * 100) : null
+      const speed = stats && bottomInfoCount(stats.decodeMs) > 0 ? bottomInfoCount(stats.decodeTokens) / (stats.decodeMs / 1000) : null
+      const ttft = stats && bottomInfoCount(stats.ttftSteps) > 0 ? stats.ttftMs / stats.ttftSteps : null
+      const currency = (remote && remote.currency) || 'CNY'
+      const sessionCost = remote && remote.session ? remote.session.cost : null
+      const unpriced = remote && remote.session ? bottomInfoCount(remote.session.unpricedTokens) : 0
+
+      const show = (id) => fields[id] !== false
+      const nodes = []
+      const push = (key, node) => nodes.push(h('span', { key, style: { whiteSpace: 'nowrap' } }, node))
+
+      if (show('model')) {
+        push(
+          'model',
+          models && (models.providerDisplay || models.modelDisplay)
+            ? h(
+                'span',
+                null,
+                models.providerDisplay
+                  ? h('span', { style: { color: T.tertiary } }, `${models.providerDisplay} · `)
+                  : null,
+                models.modelDisplay || models.model || '',
+                models.vision
+                  ? h('span', { style: { color: T.caption, marginLeft: 4, fontSize: FONT_SMALL } }, tr('bi.vision'))
+                  : null,
+              )
+            : h('span', { style: { color: T.caption } }, tr('bi.modelUnknown')),
+        )
+      }
+      if (show('context') && occupancy) {
+        push(
+          'context',
+          h(
+            'span',
+            { style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
+            h(BottomInfoRing, { percent: occupancy.percent }),
+            h('span', null, `${occupancy.percent}%`),
+          ),
+        )
+      }
+      if (show('tokens') && (billedInput > 0 || outputTokens > 0)) {
+        push(
+          'tokens',
+          h(
+            'span',
+            null,
+            h('span', { style: { color: T.caption } }, 'tok '),
+            `${compactTokens(billedInput)} / ${compactTokens(outputTokens)}`,
+          ),
+        )
+      }
+      if (show('cache') && cachePercent != null) {
+        push(
+          'cache',
+          h(
+            'span',
+            null,
+            h('span', { style: { color: T.caption } }, 'cache '),
+            `${cachePercent}%`,
+          ),
+        )
+      }
+      if (show('sessionCost') && sessionCost != null) {
+        push(
+          'sessionCost',
+          h(
+            'span',
+            { title: unpriced > 0 ? `${tr('bi.unpriced')}: ${compactTokens(unpriced)} tok` : undefined },
+            h('span', { style: { color: T.caption } }, 'cost '),
+            moneyText(sessionCost, currency),
+            unpriced > 0 ? h('span', { style: { color: T.caption } }, ' +') : null,
+          ),
+        )
+      }
+      const rollups = [
+        ['todayCost', remote && remote.today],
+        ['monthCost', remote && remote.month],
+        ['totalCost', remote && remote.total],
+      ]
+      for (const [key, bucket] of rollups) {
+        if (!show(key) || !bucket) continue
+        push(
+          key,
+          h(
+            'span',
+            null,
+            h('span', { style: { color: T.caption } }, tr(`bi.short.${key}`)),
+            moneyText(bucket.cost, currency),
+          ),
+        )
+      }
+      if (show('speed') && speed != null) {
+        push(
+          'speed',
+          h('span', null, `${speed.toFixed(1)} tok/s`),
+        )
+      }
+      if (show('ttft') && ttft != null) {
+        push('ttft', h('span', null, `TTFT ${durationText(ttft)}`))
+      }
+      if (show('llmTime') && stats && bottomInfoCount(stats.llmMs) > 0) {
+        push('llmTime', h('span', null, `LLM ${durationText(stats.llmMs)}`))
+      }
+      if (show('toolTime') && stats && bottomInfoCount(stats.toolMs) > 0) {
+        push('toolTime', h('span', null, `tool ${durationText(stats.toolMs)}`))
+      }
+      if (show('turnsSteps') && stats) {
+        push('turnsSteps', h('span', null, `${bottomInfoCount(stats.turns)} turns · ${bottomInfoCount(stats.steps)} steps`))
+      }
+      if (show('clock')) {
+        push('clock', h('span', { style: { color: T.caption } }, clockText(now)))
+      }
+
+      const visible = density === 'full' ? nodes : nodes.slice(0, BOTTOM_INFO_COMPACT_LIMIT)
+
+      return h(
+        'div',
+        {
+          'data-dsh-toolkit': 'bottom-info',
+          title: tr('bi.toggle'),
+          onClick: () => writeBottomDensity(density === 'full' ? 'compact' : 'full'),
+          style: {
+            display: 'flex',
+            flexWrap: density === 'full' ? 'wrap' : 'nowrap',
+            alignItems: 'center',
+            gap: density === 'full' ? '4px 12px' : 10,
+            padding: '2px 4px 0',
+            minHeight: 18,
+            overflow: 'hidden',
+            fontSize: 11,
+            lineHeight: 1.5,
+            color: T.secondary,
+            fontFamily: T.fontCode,
+            cursor: 'pointer',
+            userSelect: 'none',
+          },
+        },
+        visible,
+      )
+    }
+
+    function BottomInfoSection({ tr }) {
+      const [density, setDensity] = useState(readBottomDensity)
+      const [fields, setFields] = useState(readBottomFields)
+
+      useEffect(() => {
+        const sync = () => {
+          setDensity(readBottomDensity())
+          setFields(readBottomFields())
+        }
+        bottomInfoWatchers.add(sync)
+        return () => {
+          bottomInfoWatchers.delete(sync)
+        }
+      }, [])
+
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            border: `1px solid ${T.border}`,
+            borderRadius: T.radiusMd,
+            background: T.base,
+            overflow: 'hidden',
+          },
+        },
+        h('div', { style: { padding: '10px 12px', fontSize: FONT_SMALL, fontWeight: 600, color: T.text, borderBottom: `1px solid ${T.border}` } }, tr('bi.settings.title')),
+        h('div', { style: { padding: '8px 12px 0', fontSize: FONT_SMALL, color: T.secondary, lineHeight: 1.6 } }, tr('bi.settings.intro')),
+        h(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px 4px', fontSize: FONT_SMALL, color: T.secondary, cursor: 'pointer' } },
+          h('input', {
+            type: 'checkbox',
+            checked: density === 'full',
+            onChange: (event) => writeBottomDensity(event.target.checked ? 'full' : 'compact'),
+          }),
+          tr('bi.settings.full'),
+        ),
+        h(
+          'div',
+          {
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+              gap: '4px 12px',
+              padding: '6px 12px 12px',
+            },
+          },
+          BOTTOM_INFO_FIELDS.map((field) =>
+            h(
+              'label',
+              {
+                key: field.id,
+                style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: FONT_SMALL, color: T.secondary, cursor: 'pointer' },
+              },
+              h('input', {
+                type: 'checkbox',
+                checked: fields[field.id] !== false,
+                onChange: (event) => writeBottomFields({ ...readBottomFields(), [field.id]: event.target.checked }),
+              }),
+              tr(field.labelKey),
+            ),
+          ),
+        ),
+      )
+    }
+
+    // -----------------------------------------------------------------
     // Plugin body.
     // -----------------------------------------------------------------
     function apply(ctx) {
@@ -6062,6 +6747,18 @@ return module.exports;
       const jobsT = ctx.locale.bind(JobsMonitor.NS)
       SVC = ctx
 
+      // Settings panel: keep the wheel/trackpad scroll inside the panel's own
+      // scroller. Without `overscroll-behavior: contain` the scroll chains past
+      // the boundary into the page and Chromium replays its overscroll bounce on
+      // every further tick — the "sticky / rubber-band" feel at the top and
+      // bottom of a long section. Scoped to the settings dialog only.
+      if (typeof document !== 'undefined' && !document.getElementById('dsh-toolkit-scroll-css')) {
+        const el = document.createElement('style')
+        el.id = 'dsh-toolkit-scroll-css'
+        el.textContent = '[data-shortcut-modal="settings"] > [class*="_options"] { overscroll-behavior: contain; transform: translateZ(0); }'
+        ;(document.head || document.body).appendChild(el)
+      }
+
       // Settings page: the feature switches.
       ctx.slots.inject('settings.section', () =>
         ctx.slots.register(
@@ -6075,6 +6772,33 @@ return module.exports;
           ToolkitSettings,
         ),
       )
+
+      // Composer dock — registered at priority -1000 so this row shadows the
+      // engine's own stats row (priority 0) while the feature is on; turning the
+      // feature off restores the native row.
+      ctx.effect(() => {
+        let disposeBar = null
+        const sync = () => {
+          if (disposeBar) {
+            disposeBar()
+            disposeBar = null
+          }
+          if (!isFeatureEnabled('bottom-info')) return
+          disposeBar = ctx.slots.inject('conversation.composer.dock', () =>
+            ctx.slots.register(
+              { name: 'conversation.composer.dock', id: 'dsh-toolkit/bottom-info', priority: -1000 },
+              (slotProps) => h(BottomInfoBar, { ...slotProps, t }),
+            ),
+          )
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (disposeBar) disposeBar()
+          disposeBar = null
+        }
+      }, 'dsh-toolkit: bottom info bar')
 
       // Merged dock — active sessions and background jobs share one floating entry
       // and one panel with two collapsible sections. Mounted while either feature

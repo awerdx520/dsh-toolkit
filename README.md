@@ -7,7 +7,8 @@
 | 功能 | 默认 | 迁移自 | 说明 |
 | --- | --- | --- | --- |
 | 活动 | 开 | — | 右下角浮动图标，点开后常驻（再点图标或按 Esc 关闭）。面板分两个可折叠区：**活动会话**列出所有工作区的会话（进行中/待查看，右上角带徽标），**后台命令**汇总所有会话只列长时间运行与高风险的作业；两个功能都关时图标自动消失。 |
-| 凭据设置 | 开 | `@local/dsh-credentials-settings` | 设置页「凭据」节：列出 `.credentials.yaml` 里所有引用名、哪些已配置、查看明文、写入新值、删除。点输入框直接编辑（查看明文后点击输入框即转入编辑），行尾 ✓ 保存、× 删除；标题旁「刷新」重读全部，窗口重新获得焦点时也会自动重读。删除后该名称若仅来自本页或凭据库则整行消失，仍被设置文本引用的保留并提示。查看明文走一条仅回环的路由（`/api/credentials-plain/read`）。 |
+| 底部信息 | 开 | `dsh-bottom-info-bar` | 输入框下方一行：供应商与服务模型（modlens 包装路由显示原模型并带「视觉」标记）、上下文占用 %、输入/输出 token、缓存命中 %、本次 / 今日 / 30 天 / 累计花费（人民币元）、输出速度、首字延迟、LLM 与工具耗时、轮次/步骤、当前时间。点这一行在「完整 / 精简」之间切换，精简只留前 6 项；设置页可勾选字段。花费由宿主在 `llm/stream` 的 usage 块上记账（`~/.dsh/dsh-toolkit/usage-ledger.jsonl`），按内置价格表折算，模型不在表里显示 `+` 并计入未定价 token；浏览器经 `/api/dsh-toolkit/usage` 只读汇总。 |
+| 凭据设置 | 开 | `@local/dsh-credentials-settings` | 设置页「凭据」节：列出 `.credentials.yaml` 里所有引用名、哪些已配置、查看明文、写入新值、重命名、删除。点输入框直接编辑（查看明文后点击输入框即转入编辑），行尾 ✓ 保存、× 删除、铅笔改名称（回车提交，Esc 取消）：改名会读旧值写入新名再删旧名，失败时回滚，不会在两个名字下留同一份密钥；旧名称若仍被设置引用会保留在列表并提示。标题旁「刷新」重读全部，窗口重新获得焦点时也会自动重读。删除后该名称若仅来自本页或凭据库则整行消失，仍被设置文本引用的保留并提示。查看明文走一条仅回环的路由（`/api/credentials-plain/read`）。 |
 | 图与流程图 | 开 | `dsh-plot-fence` | 对话里的 ` ```plot `（函数曲线，滚轮缩放 / 拖拽 / hover 读数）、` ```flow `（流程与架构图，自动分层、点击高亮上下游、全屏），外加 ` ```sequence `（时序）、` ```tree `（缩进树）、` ```er `（实体关系）、` ```gantt `（甘特）四种纯 HTML/CSS 围栏。一个开关管全部图种。 |
 | 后台任务监控 | 开 | `dsh-jobs-monitor` | 对话页签汇总本会话正在运行的后台命令；所有会话的汇总并入上面的「活动」浮动面板，不再单独浮动。 |
 | 重启 / 热重载 | 开 | `dsh-restart` | 账户菜单里的「重启」「关闭」、侧栏热重启与硬刷新按钮。具体命令与确认框在插件设置（`unit` / `restartMode` / `hotMode` 等）里。 |
@@ -50,6 +51,12 @@ pnpm add github:awerdx520/dsh-toolkit
 
 （`link:` 用于本地开发改一行生效；`github:` 用于其他机器，升级靠改 tag/重新 add。）
 
+## 底部信息与花费账本
+
+- 账本：`~/.dsh/dsh-toolkit/usage-ledger.jsonl`，一行一次对话请求（时间、会话、供应商、模型、输入 / 缓存读 / 缓存写 / 输出 token）。删掉即清零历史。
+- 价格表在 `index.js` 的 `USAGE_PRICES`，单位是人民币元 / 百万 token，`peak` 与 `offpeak` 按北京时间工作日 09:00–12:00、14:00–18:00 切换。加模型直接加键，支持 `供应商:模型`、`供应商:模型名`、裸模型名三种写法。
+- modlens 的 `modlens-<上游>` 包装路由会在 `llm/stream` 里再进一程上游调用：带 `via` 的那一程不记账，账本统一记到上游供应商；展示时去掉 `(modlens vision)` 后缀并标「视觉」，视觉层自身的开销暂不单独计。
+
 ## 会话导出与图种语法
 
 导出与标签都在侧栏会话的右键菜单里（默认开，可关），标题栏上不加任何按钮。颜色与排版全部内联，HTML 是单文件；导出保留工具调用与结果，方便复盘。
@@ -81,7 +88,7 @@ pnpm add github:awerdx520/dsh-toolkit
 ```
 package.json      # dsh.bundle → cordis.patch.yml，dsh.client → client.js
 cordis.patch.yml  # 把本包装成一个 Loader 行
-index.js          # Host 半：凭据明文路由 + 重启/热重载路由 + 会话导出与补丁路由 + WSL 通知
+index.js          # Host 半：凭据明文路由 + 重启/热重载路由 + 会话导出与补丁路由 + WSL 通知 + 用量账本
 client.js         # 全部界面功能，免构建：window.__ModuleLoader__.load
 wsl-toast.js      # WSL 通知渠道：经 PowerShell 调 BurntToast / 本地 toast 桥（自 dsh-notify 移植）
 wsl-toast.ps1     # 上面的 PowerShell 发送脚本
