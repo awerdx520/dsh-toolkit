@@ -21,7 +21,7 @@
 | 自定义 CSS | 关 | — | 设置页「自定义 CSS」区：注入任意样式（字体、间距、配色），保存即时生效，清空即移除。 |
 | 锁定宽度 | 关 | — | 会话内容区左右两条手柄和侧栏手柄全部失效（拖动、滚轮调宽都拦掉），布局不会被误拖改变；设置页「锁定面板宽度」或 `Ctrl`/`⌘`+`K` 里切换。 |
 | 插件诊断 | 开 | `@ragnoryok1/dsh-plugin-doctor` | 内置「插件」设置页新增「诊断」标签：列出加载失败、声明但未运行（失败更新留下的空壳）、无法从界面管理、已禁用和带版本警告的插件。 |
-| WSL 通知 | 开（WSL 内自动） | `dsh-notify` | 在 WSL 里，回复完成或需要确认时通过 Windows 通知中心提醒（页面关闭也收得到）；设置页底部有发送测试按钮。非 WSL 主机不挂载。 |
+| 通知 | 开 | `dsh-notify` | 同一事件只走一条通道，不双弹。**浏览器开着时**用浏览器通知：审批请求带「允许一次 / 拒绝」按钮，点了就直接应答该审批；回复完成点开直达对应会话（仅后台标签页时提醒，可关）。**页面与浏览器都关了**（或从没授权过浏览器通知）自动退回 Windows 通知中心（WSL 主机）：审批带「打开处理」按钮——宿主拿不到审批应答权，按钮只负责把页面叫回来。设置页可选审批提醒 / 完成提醒 / 仅后台提醒，并显示当前生效通道；浏览器通知权限要在页面点一次「授权」。非 WSL 主机且浏览器没有通知权限时，通知静默。 |
 
 每个功能都能在 **设置 → 功能合集** 里单独关闭；关闭后对应的界面立刻消失，不需要卸载插件，也不需要重启。
 
@@ -90,9 +90,9 @@ pnpm add github:awerdx520/dsh-toolkit
 ```
 package.json      # dsh.bundle → cordis.patch.yml，dsh.client → client.js
 cordis.patch.yml  # 把本包装成一个 Loader 行
-index.js          # Host 半：凭据明文路由 + 重启/热重载路由 + 会话导出与补丁路由 + WSL 通知 + 用量账本
+index.js          # Host 半：凭据明文路由 + 重启/热重载路由 + 会话导出与补丁路由 + 通知（浏览器 + Windows 兜底） + 用量账本
 client.js         # 全部界面功能，免构建：window.__ModuleLoader__.load
-wsl-toast.js      # WSL 通知渠道：经 PowerShell 调 BurntToast / 本地 toast 桥（自 dsh-notify 移植）
+wsl-toast.js      # Windows 通知渠道（浏览器不在时的兜底）：经 PowerShell 调 BurntToast / 本地 toast 桥（自 dsh-notify 移植）
 wsl-toast.ps1     # 上面的 PowerShell 发送脚本
 wsl-dbus-bridge.py # 无 BurntToast 时的本地回退（小窗口 + DBus）
 patches/          # 对 DSH 内置包的本地修复（升级后需重放）

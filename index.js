@@ -6,10 +6,13 @@
  * webServer), so each mount waits for its service with ctx.inject and does
  * nothing when the service never appears.
  *
- * The only Host capability today is the credentials reader used by the
- * Credentials settings page: the engine's credentials Remote is write-only by
- * design (no method returns a secret), so revealing a value the owner already
- * stored on this machine needs one loopback-only route. See credentialsRoute().
+ * Host capabilities mounted here (each module waits for its own services):
+ * credentials plaintext route, restart / hot-reload routes, session export and
+ * patch replay, notification delivery (the page raises browser notifications
+ * while it is up, Windows toasts are the fallback once no page can), and the
+ * usage ledger. The engine's credentials Remote is write-only by design (no
+ * method returns a secret), so revealing a value the owner already stored on
+ * this machine needs one loopback-only route. See credentialsRoute().
  */
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -24,6 +27,7 @@ import { createWslToast, detectWsl, normalizeWslToast } from './wsl-toast.js'
 const CREDENTIALS_ROUTE = '/api/credentials-plain/read'
 const NOTIFY_STATUS_ROUTE = '/api/dsh-toolkit/notify/status'
 const NOTIFY_TEST_ROUTE = '/api/dsh-toolkit/notify/test'
+const NOTIFY_PRESENCE_ROUTE = '/api/dsh-toolkit/notify/presence'
 const CREDENTIAL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 /** Signed browser-session record key created by dsh-client-connection. */
@@ -68,6 +72,22 @@ function trustedHost(host) {
 
 function b64url(buffer) {
   return Buffer.from(buffer).toString('base64url')
+}
+
+/**
+ * Same-origin fence for the notification presence beat: a page on another site
+ * must not be able to claim "a DSH page is open" and silence the Windows toast.
+ */
+function notifyTrustedRequest(req) {
+  if (!trustedHost(req.headers.host)) return false
+  if (req.headers['sec-fetch-site'] === 'cross-site') return false
+  const origin = req.headers.origin
+  if (origin === undefined) return true
+  try {
+    return new URL(origin).host === req.headers.host
+  } catch {
+    return false
+  }
 }
 
 function signingSecret(doc) {
@@ -862,6 +882,34 @@ function applyWslNotify(ctx) {
   const seenApprovals = new Set()
   const TURN_THROTTLE_MS = 15000
   const APPROVAL_CACHE_LIMIT = 500
+  // Live browser pages, one row per page that posted a presence beat. The page
+  // is the approval answerer in this application, so an open page always owns
+  // the notification; this registry exists only to stop the Windows toast from
+  // duplicating what the page can already surface.
+  const PRESENCE_TTL_MS = 45000
+  const presence = new Map()
+  /** Origin of the bound listener (`http://127.0.0.1:3080`), filled in once webServer is up. */
+  let pageOrigin = ''
+  const livePresence = () => {
+    const now = Date.now()
+    for (const [id, entry] of presence) if (now - entry.at > PRESENCE_TTL_MS) presence.delete(id)
+    return [...presence.values()]
+  }
+  /**
+   * Which channel owns a notification right now: `browser` when a page is open
+   * on screen or can raise its own notification, `toast` when only the Windows
+   * surface is left, `none` when neither exists.
+   */
+  const delivery = () => {
+    const rows = livePresence()
+    if (rows.some((row) => row.visibility === 'visible')) return 'browser'
+    if (rows.some((row) => row.permission === 'granted')) return 'browser'
+    return toast ? 'toast' : 'none'
+  }
+  const sendToast = (note) => {
+    if (!toast) return
+    void toast.send(note)
+  }
   const sessionTitle = (session) => {
     const header = session && session.header
     const title = header && typeof header.title === 'string' ? header.title.trim() : ''
@@ -888,10 +936,18 @@ function applyWslNotify(ctx) {
             const tool = event.data && typeof event.data.toolName === 'string' && event.data.toolName.length > 0 ? event.data.toolName : '工具'
             const raw = event.data && typeof event.data.reason === 'string' ? event.data.reason.trim() : ''
             const reason = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw
-            void toast.send({
+            // The page handles this one whenever it is up: a visible tab shows
+            // the approval card itself, and a background tab raises a browser
+            // notification with its own allow/deny buttons.
+            if (delivery() !== 'toast') return
+            sendToast({
               title: `需要确认 · ${sessionTitle(session)}`,
               body: reason.length > 0 ? `${tool} · ${reason}` : tool,
               type: 'warning',
+              // The host cannot answer an approval (the page is the only
+              // answerer), so the button opens the application where the card
+              // is waiting instead of pretending to decide it here.
+              actions: pageOrigin ? [{ content: '打开处理', arguments: pageOrigin, style: 'success' }] : [],
             })
             return
           }
@@ -904,10 +960,12 @@ function applyWslNotify(ctx) {
           // exactly the alert worth interrupting for.
           if ((kind === '' || kind === 'completed') && now - (lastTurnAt.get(sessionId) || 0) < TURN_THROTTLE_MS) return
           lastTurnAt.set(sessionId, now)
-          void toast.send({
+          if (delivery() !== 'toast') return
+          sendToast({
             title: kind === '' || kind === 'completed' ? '回复完成' : `回复中断（${kind}）`,
             body: sessionTitle(session),
             type: 'info',
+            actions: pageOrigin ? [{ content: '打开会话', arguments: pageOrigin }] : [],
           })
         } catch (error) {
           ctx.logger?.warn?.(`dsh-toolkit: 通知事件处理失败: ${error && error.message ? error.message : error}`)
@@ -921,13 +979,67 @@ function applyWslNotify(ctx) {
   }
 
   ctx.inject(['webServer'], (inner) => {
+    pageOrigin = (() => {
+      try {
+        return String(inner.webServer.getOrigin() || '')
+      } catch {
+        return ''
+      }
+    })()
     inner.effect(() =>
       inner.webServer.register({
         kind: 'exact',
         path: NOTIFY_STATUS_ROUTE,
         handler: (req, res) => {
           if (req.method !== 'GET' && req.method !== 'HEAD') return toolkitSend(res, 405, { error: 'method not allowed' })
-          toolkitSend(res, 200, { wsl, enabled: toast !== null, probe: toast ? toast.probe() : null })
+          toolkitSend(res, 200, {
+            wsl,
+            enabled: toast !== null,
+            probe: toast ? toast.probe() : null,
+            origin: pageOrigin,
+            delivery: delivery(),
+            presence: livePresence().map((row) => ({
+              visibility: row.visibility,
+              focused: row.focused === true,
+              permission: row.permission,
+              ageMs: Date.now() - row.at,
+            })),
+          })
+        },
+      }),
+    )
+    inner.effect(() =>
+      inner.webServer.register({
+        kind: 'exact',
+        path: NOTIFY_PRESENCE_ROUTE,
+        handler: (req, res) => {
+          return (async () => {
+            if (req.method !== 'POST') return toolkitSend(res, 405, { error: 'method not allowed' })
+            if (!notifyTrustedRequest(req)) return toolkitSend(res, 403, { error: 'forbidden' })
+            const declared = Number(req.headers['content-length'])
+            if (Number.isFinite(declared) && declared > 4096) return toolkitSend(res, 413, { error: 'payload too large' })
+            let body = {}
+            try {
+              body = await readRequestJson(req)
+            } catch {
+              return toolkitSend(res, 400, { error: 'invalid json' })
+            }
+            const clientId = typeof body.clientId === 'string' ? body.clientId.slice(0, 64) : ''
+            if (clientId.length === 0) return toolkitSend(res, 400, { error: 'clientId required' })
+            const visibility = body.visibility === 'visible' || body.visibility === 'closed' ? body.visibility : 'hidden'
+            const permission = body.permission === 'granted' || body.permission === 'denied' ? body.permission : 'default'
+            if (visibility === 'closed') presence.delete(clientId)
+            else
+              presence.set(clientId, {
+                at: Date.now(),
+                visibility,
+                focused: body.focused === true,
+                permission,
+              })
+            // Answering the beat with the decision the host itself just took
+            // keeps the page and the toast from disagreeing about who owns it.
+            toolkitSend(res, 200, { ok: true, delivery: delivery(), origin: pageOrigin })
+          })()
         },
       }),
     )
@@ -938,7 +1050,16 @@ function applyWslNotify(ctx) {
         handler: (req, res) => {
           if (req.method !== 'POST') return toolkitSend(res, 405, { error: 'method not allowed' })
           if (!toast) return toolkitSend(res, 409, { ok: false, error: '该主机不在 WSL 中，未挂载 WSL 通知' })
-          void toast.send({ title: 'DSH 通知测试', body: '来自 dsh-toolkit 的 WSL 通知', type: 'info' }).then(
+          void toast
+            .send({
+              title: 'DSH 通知测试',
+              body: '这条通知带审批按钮：点「打开处理」回到页面',
+              type: 'info',
+              // Demonstrates the approval affordance a real approval toast
+              // carries; the button only opens the app, it never decides.
+              actions: pageOrigin ? [{ content: '打开处理', arguments: pageOrigin, style: 'success' }] : [],
+            })
+            .then(
             (result) => toolkitSend(res, 200, { ok: result.ok === true, result }),
             (error) => toolkitSend(res, 500, { ok: false, error: String((error && error.message) || error) }),
           )

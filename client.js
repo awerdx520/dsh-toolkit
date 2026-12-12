@@ -72,6 +72,12 @@ window.__ModuleLoader__.load({
         defaultEnabled: true,
       },
       {
+        id: 'notifications',
+        labelKey: 'feature.notifications.label',
+        hintKey: 'feature.notifications.hint',
+        defaultEnabled: true,
+      },
+      {
         id: 'diagrams',
         labelKey: 'feature.diagrams.label',
         hintKey: 'feature.diagrams.hint',
@@ -426,22 +432,99 @@ window.__ModuleLoader__.load({
     // channel). The host mount is automatic on WSL; this card only reports
     // the state and offers a one-click test toast.
     // -----------------------------------------------------------------
+    // -----------------------------------------------------------------
+    // Notifications — two channels that must never fire together.
+    //
+    // The page is the only surface that can ANSWER an approval (it holds the
+    // pending interaction), so it owns approvals whenever it is connected: a
+    // hidden tab raises a browser notification whose buttons decide the
+    // request, and it tells the host through a presence beat so the Windows
+    // toast stays quiet. With no page connected the host owns the notification,
+    // and since nothing on the Windows side can answer for a page that is not
+    // there, its only button opens the application where the approval waits.
+    // -----------------------------------------------------------------
+    function MiniSwitch({ enabled, onToggle, label, hint }) {
+      return h(
+        'div',
+        {
+          role: 'switch',
+          'aria-checked': enabled,
+          tabIndex: 0,
+          onClick: () => onToggle(!enabled),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onToggle(!enabled)
+            }
+          },
+          style: { display: 'flex', alignItems: 'center', gap: 10, padding: '6px 0', cursor: 'pointer', userSelect: 'none' },
+        },
+        h(
+          'span',
+          { style: { flex: '1 1 auto', minWidth: 0 } },
+          h('span', { style: { display: 'block', fontSize: FONT_SMALL, fontWeight: 600, color: T.text } }, label),
+          hint
+            ? h('span', { style: { display: 'block', marginTop: 1, fontSize: 11, color: T.tertiary, lineHeight: 1.5 } }, hint)
+            : null,
+        ),
+        h(
+          'span',
+          {
+            'aria-hidden': 'true',
+            style: {
+              flex: '0 0 auto',
+              position: 'relative',
+              width: 36,
+              height: 20,
+              borderRadius: 10,
+              background: enabled ? T.success : T.borderStrong,
+              transition: 'background-color 160ms ease',
+            },
+          },
+          h('span', {
+            style: {
+              position: 'absolute',
+              top: 2,
+              left: enabled ? 18 : 2,
+              width: 16,
+              height: 16,
+              borderRadius: 8,
+              background: '#fff',
+              transition: 'left 160ms ease',
+            },
+          }),
+        ),
+      )
+    }
+
     function NotifySection({ tr }) {
       const [state, setState] = useState(null)
       const [busy, setBusy] = useState(false)
       const [result, setResult] = useState('')
+      const [permission, setPermission] = useState(notifyPermission)
+      const [prefs, setPrefs] = useState(readNotifyPrefs)
+      useEffect(() => subscribeNotifyPrefs(() => setPrefs(readNotifyPrefs())), [])
       useEffect(() => {
         let alive = true
-        fetch(NOTIFY_STATUS_ROUTE, { credentials: 'same-origin' })
-          .then((res) => res.json())
-          .then((data) => {
-            if (alive) setState(data)
-          })
-          .catch(() => {
-            if (alive) setState({ wsl: false, enabled: false })
-          })
+        const load = () => {
+          fetch(NOTIFY_STATUS_ROUTE, { credentials: 'same-origin' })
+            .then((res) => res.json())
+            .then((data) => {
+              if (alive) setState(data)
+            })
+            .catch(() => {
+              if (alive) setState({ wsl: false, enabled: false })
+            })
+        }
+        load()
+        // The channel ownership moves with the pages that are open, so the
+        // report stays live while the panel is on screen.
+        const timer = window.setInterval(() => {
+          if (document.visibilityState !== 'hidden') load()
+        }, 8000)
         return () => {
           alive = false
+          window.clearInterval(timer)
         }
       }, [])
       const send = () => {
@@ -453,16 +536,372 @@ window.__ModuleLoader__.load({
           .catch(() => setResult(tr('notify.failed')))
           .finally(() => setBusy(false))
       }
+      const ask = () => {
+        setResult('')
+        requestNotifyPermission().then((value) => setPermission(value === 'granted' ? 'granted' : notifyPermission()))
+      }
+      const update = (patch) => writeNotifyPrefs({ ...readNotifyPrefs(), ...patch })
+      const test = () => {
+        setResult('')
+        if (permission !== 'granted') {
+          setResult(tr('notify.needPermission'))
+          return
+        }
+        const note = raiseNotification(tr('notify.testTitle'), { body: tr('notify.testBody'), tag: 'dsh-toolkit-test' })
+        setResult(note ? tr('notify.testSent') : tr('notify.failed'))
+      }
       const wsl = Boolean(state && state.wsl)
+      const delivery = state && typeof state.delivery === 'string' ? state.delivery : ''
+      const deliveryText = delivery === 'browser' ? tr('notify.channelBrowser') : delivery === 'toast' ? tr('notify.channelToast') : delivery === 'none' ? tr('notify.channelNone') : ''
+      const permissionText =
+        permission === 'granted'
+          ? tr('notify.permissionGranted')
+          : permission === 'denied'
+            ? tr('notify.permissionDenied')
+            : permission === 'unsupported'
+              ? tr('notify.permissionUnsupported')
+              : tr('notify.permissionDefault')
       const card = { border: `1px solid ${T.border}`, borderRadius: T.radiusMd, background: T.base, padding: '10px 12px', fontFamily: T.font }
-      return h('div', { style: card },
+      const button = { padding: '4px 12px', borderRadius: 6, cursor: 'pointer', border: `1px solid ${T.borderStrong}`, background: 'transparent', color: 'inherit' }
+      return h(
+        'div',
+        { style: card },
         h('div', { style: { fontWeight: 600, marginBottom: 4 } }, tr('notify.title')),
+        deliveryText !== '' ? h('div', { style: { fontSize: FONT_SMALL, color: T.secondary, marginBottom: 8 } }, deliveryText) : null,
+
+        h('div', { style: { fontSize: FONT_SMALL, fontWeight: 700, color: T.secondary, margin: '8px 0 2px' } }, tr('notify.browser')),
+        h('div', { style: { fontSize: FONT_SMALL, color: T.secondary, lineHeight: 1.6 } }, tr('notify.browserHint')),
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 8, flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: FONT_SMALL, color: permission === 'granted' ? T.success : T.secondary } }, permissionText),
+          permission !== 'granted' && permission !== 'unsupported'
+            ? h('button', { onClick: ask, style: button }, tr('notify.askPermission'))
+            : null,
+          permission !== 'unsupported'
+            ? h('button', { onClick: test, style: button }, tr('notify.testBrowser'))
+            : null,
+          result !== '' ? h('span', { style: { fontSize: FONT_SMALL, color: T.secondary } }, result) : null,
+        ),
+        h(MiniSwitch, {
+          enabled: prefs.approve,
+          onToggle: (next) => update({ approve: next }),
+          label: tr('notify.prefApprove'),
+          hint: tr('notify.prefApproveHint'),
+        }),
+        h(MiniSwitch, {
+          enabled: prefs.done,
+          onToggle: (next) => update({ done: next }),
+          label: tr('notify.prefDone'),
+        }),
+        h(MiniSwitch, {
+          enabled: prefs.hiddenOnly,
+          onToggle: (next) => update({ hiddenOnly: next }),
+          label: tr('notify.prefHiddenOnly'),
+          hint: tr('notify.prefHiddenOnlyHint'),
+        }),
+
+        h('div', { style: { fontSize: FONT_SMALL, fontWeight: 700, color: T.secondary, margin: '12px 0 2px' } }, tr('notify.wslTitle')),
         h('div', { style: { fontSize: FONT_SMALL, color: T.secondary, lineHeight: 1.6 } }, wsl ? tr('notify.auto') : tr('notify.notWsl')),
         wsl
-          ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 } },
-              h('button', { onClick: send, disabled: busy, style: { padding: '4px 12px', borderRadius: 6, cursor: 'pointer', border: `1px solid ${T.borderStrong}`, background: 'transparent', color: 'inherit' } }, busy ? tr('notify.testing') : tr('notify.test')),
-              result !== '' ? h('span', { style: { fontSize: FONT_SMALL, color: T.secondary } }, result) : null)
-          : null)
+          ? h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 } },
+              h('button', { onClick: send, disabled: busy, style: button }, busy ? tr('notify.testing') : tr('notify.test')),
+              result !== '' ? h('span', { style: { fontSize: FONT_SMALL, color: T.secondary } }, result) : null,
+            )
+          : null,
+      )
+    }
+
+    /**
+     * Mount the page side of the notification channel.
+     *
+     * Two jobs: raise browser notifications for approvals and finished turns,
+     * and keep telling the host what this page can surface, so the host knows
+     * whether its Windows toast is the channel or a duplicate. Disposed with
+     * the feature switch.
+     *
+     * The status seat is resolved lazily through `ctx.get('uiSession')` rather
+     * than added to `inject`: a missing service must degrade to "no browser
+     * notification" instead of deactivating the whole plugin.
+     */
+    function startBrowserNotify(ctx) {
+      const clientId = notifyClientId()
+      const lastRunning = new Map()
+      const seenApprovals = new Set()
+      let seat = null
+      let seatOff = null
+      const snapshot = () => {
+        if (!seat) return null
+        try {
+          const value = seat.getSnapshot()
+          return value && typeof value.get === 'function' ? value : null
+        } catch {
+          return null
+        }
+      }
+      const sessionLabel = (sessionId) => {
+        try {
+          const list = ctx.sessions && ctx.sessions.list ? ctx.sessions.list.getSnapshot() : null
+          const summary = list && list.byId ? list.byId[sessionId] : null
+          const title = summary && (summary.displayTitle || summary.title)
+          return typeof title === 'string' && title.trim() !== '' ? title.trim() : 'DSH'
+        } catch {
+          return 'DSH'
+        }
+      }
+      const openSession = (sessionId) => {
+        try {
+          window.focus()
+        } catch {
+          /* the tab may already be focused */
+        }
+        try {
+          if (ctx.uiWorkspace && typeof ctx.uiWorkspace.openSession === 'function') ctx.uiWorkspace.openSession(sessionId)
+        } catch {
+          /* the page is still where the approval waits */
+        }
+      }
+      /**
+       * Answer the request the notification announced. A stale notification
+       * must not decide the NEXT request, so the key has to match.
+       */
+      const answerPending = (sessionId, key, decision) => {
+        const current = snapshot()
+        if (!current) return false
+        try {
+          const state = current.get(sessionId)
+          const pending = state && state.pendingInteraction
+          if (!pending || typeof pending.answer !== 'function') return false
+          if (key && pending.key && pending.key !== key) return false
+          const outcome = pending.answer(decision)
+          if (outcome && typeof outcome.catch === 'function') outcome.catch(() => {})
+          return true
+        } catch {
+          return false
+        }
+      }
+      const bind = (note, onAction, onOpen) => {
+        if (!note) return
+        note.onclick = (event) => {
+          const action = event && typeof event.action === 'string' ? event.action : ''
+          const decided = action !== '' && onAction(action) === true
+          if (!decided) onOpen()
+          try {
+            note.close()
+          } catch {
+            /* already gone */
+          }
+        }
+      }
+      /**
+       * First tab to claim a notification announces it, so two open tabs do
+       * not toast the same approval twice.
+       */
+      const claim = (key) => {
+        try {
+          const raw = window.localStorage.getItem('dsh-toolkit.notify-claims.v1')
+          const claims = raw ? JSON.parse(raw) : {}
+          const now = Date.now()
+          if (claims && typeof claims[key] === 'number' && now - claims[key] < 45000) return false
+          const next = {}
+          for (const [id, at] of Object.entries(claims || {})) if (typeof at === 'number' && now - at < 120000) next[id] = at
+          next[key] = now
+          window.localStorage.setItem('dsh-toolkit.notify-claims.v1', JSON.stringify(next))
+          return true
+        } catch {
+          return true
+        }
+      }
+      const showApproval = (sessionId, pending, key) => {
+        const prefs = readNotifyPrefs()
+        if (!isFeatureEnabled('notifications') || !prefs.approve) return
+        if (prefs.hiddenOnly && document.visibilityState === 'visible') return
+        if (!claim(`approval:${key}`)) return
+        const tool = typeof pending.toolName === 'string' && pending.toolName !== '' ? pending.toolName : 'tool'
+        const raw =
+          typeof pending.reason === 'string'
+            ? pending.reason.trim()
+            : typeof pending.displayReason === 'string'
+              ? pending.displayReason.trim()
+              : ''
+        const note = raiseNotification(`需要确认 · ${sessionLabel(sessionId)}`, {
+          body: raw === '' ? tool : `${tool} · ${raw.slice(0, 140)}`,
+          tag: `dsh-approval-${key}`,
+          renotify: true,
+          requireInteraction: true,
+          actions: [
+            { action: 'allow', title: '允许一次' },
+            { action: 'deny', title: '拒绝' },
+          ],
+        })
+        bind(
+          note,
+          (action) => {
+            if (action === 'allow') return answerPending(sessionId, pending.key, 'allowed-once')
+            if (action === 'deny') return answerPending(sessionId, pending.key, 'rejected')
+            return false
+          },
+          () => openSession(sessionId),
+        )
+      }
+      const showDone = (sessionId) => {
+        const prefs = readNotifyPrefs()
+        if (!isFeatureEnabled('notifications') || !prefs.done) return
+        if (document.visibilityState === 'visible') return
+        if (!claim(`done:${sessionId}:${Math.floor(Date.now() / 45000)}`)) return
+        const note = raiseNotification('回复完成', { body: sessionLabel(sessionId), tag: `dsh-done-${sessionId}`, renotify: true })
+        bind(note, () => false, () => openSession(sessionId))
+      }
+      const tick = () => {
+        if (!isFeatureEnabled('notifications')) return
+        const current = snapshot()
+        if (!current) return
+        current.forEach((state, sessionId) => {
+          if (!state) return
+          const wasRunning = lastRunning.get(sessionId) === true
+          const pending = state.pendingInteraction && state.pendingInteraction.kind === 'approval' ? state.pendingInteraction : null
+          if (pending) {
+            const key = typeof pending.key === 'string' && pending.key !== '' ? pending.key : `${sessionId}:${pending.callId || ''}`
+            if (!seenApprovals.has(key)) {
+              seenApprovals.add(key)
+              if (seenApprovals.size > 200) seenApprovals.delete(seenApprovals.values().next().value)
+              showApproval(sessionId, pending, key)
+            }
+          }
+          if (wasRunning && state.running !== true && state.completionUnread === true) showDone(sessionId)
+          lastRunning.set(sessionId, state.running === true)
+        })
+      }
+
+      // Presence: what this page can surface, so the host can stay silent. The
+      // beat reports 'granted' only when this page really will raise an
+      // approval notification — a page that muted them must not silence the
+      // Windows toast as well.
+      const ownsApprovals = () => seat !== null && isFeatureEnabled('notifications') && readNotifyPrefs().approve && notifyPermission() === 'granted'
+      const presenceBody = (visibility) =>
+        JSON.stringify({
+          clientId,
+          visibility,
+          focused: typeof document.hasFocus === 'function' ? document.hasFocus() === true : false,
+          permission: ownsApprovals() ? 'granted' : notifyPermission() === 'denied' ? 'denied' : 'default',
+        })
+      const beat = (visibility) => {
+        const body = presenceBody(visibility || (document.visibilityState === 'hidden' ? 'hidden' : 'visible'))
+        try {
+          const pending = fetch(NOTIFY_PRESENCE_ROUTE, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body,
+            keepalive: true,
+          })
+          if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+        } catch {
+          /* the next beat retries */
+        }
+      }
+      const leave = () => {
+        const body = presenceBody('closed')
+        try {
+          if (typeof navigator.sendBeacon === 'function' && navigator.sendBeacon(NOTIFY_PRESENCE_ROUTE, new Blob([body], { type: 'application/json' })) === true) return
+        } catch {
+          /* fall through to the fetch */
+        }
+        beat('closed')
+      }
+      /** Resolve the status seat and follow it; polled until the service is up. */
+      const attach = () => {
+        if (seat) return
+        try {
+          const service = typeof ctx.get === 'function' ? ctx.get('uiSession') : ctx.uiSession
+          const value = service && service.sessionStatus ? service.sessionStatus : null
+          if (!value || typeof value.getSnapshot !== 'function') return
+          seat = value
+          if (typeof value.subscribe === 'function') {
+            seatOff = value.subscribe(() => {
+              tick()
+              beat()
+            })
+          }
+          tick()
+          beat()
+        } catch {
+          /* keep polling from the timer */
+        }
+      }
+      const onVisibility = () => {
+        beat()
+        tick()
+      }
+      const onFocus = () => beat()
+      const onBlur = () => beat()
+      const onPrefs = () => {
+        beat()
+        tick()
+      }
+      document.addEventListener('visibilitychange', onVisibility)
+      window.addEventListener('focus', onFocus)
+      window.addEventListener('blur', onBlur)
+      window.addEventListener('pagehide', leave)
+      const unsubscribePrefs = subscribeNotifyPrefs(onPrefs)
+      const tickTimer = window.setInterval(() => {
+        attach()
+        tick()
+      }, 1500)
+      const beatTimer = window.setInterval(() => beat(), 20000)
+      attach()
+      beat()
+      // Diagnostics handle: lets the settings page and a browser console see
+      // which channel the page is claiming without guessing from the toasts.
+      const debug = {
+        state: () => ({
+          seat: seat !== null,
+          permission: notifyPermission(),
+          owns: ownsApprovals(),
+          visibility: document.visibilityState === 'hidden' ? 'hidden' : 'visible',
+          prefs: readNotifyPrefs(),
+          sessions: [...(snapshot() || new Map())].map(([id, state]) => ({
+            id,
+            running: !!(state && state.running),
+            pending: state && state.pendingInteraction ? String(state.pendingInteraction.kind || '') : '',
+            unread: !!(state && state.completionUnread),
+          })),
+        }),
+        beat: () => beat(),
+        tick: () => tick(),
+      }
+      try {
+        window.__dshToolkitNotify = debug
+      } catch {
+        /* a locked-down page simply has no handle */
+      }
+      return () => {
+        try {
+          if (window.__dshToolkitNotify === debug) delete window.__dshToolkitNotify
+        } catch {
+          /* ignore */
+        }
+        if (typeof seatOff === 'function') {
+          try {
+            seatOff()
+          } catch {
+            /* the seat is already gone */
+          }
+        }
+        seatOff = null
+        seat = null
+        document.removeEventListener('visibilitychange', onVisibility)
+        window.removeEventListener('focus', onFocus)
+        window.removeEventListener('blur', onBlur)
+        window.removeEventListener('pagehide', leave)
+        unsubscribePrefs()
+        window.clearInterval(tickTimer)
+        window.clearInterval(beatTimer)
+        // The toast channel comes back as soon as this page stops claiming it.
+        leave()
+      }
     }
 
     // -----------------------------------------------------------------
@@ -523,6 +962,99 @@ window.__ModuleLoader__.load({
     const PATCH_STATUS_ROUTE = '/api/dsh-toolkit/patches/status'
     const NOTIFY_STATUS_ROUTE = '/api/dsh-toolkit/notify/status'
     const NOTIFY_TEST_ROUTE = '/api/dsh-toolkit/notify/test'
+    const NOTIFY_PRESENCE_ROUTE = '/api/dsh-toolkit/notify/presence'
+    const NOTIFY_PREFS_KEY = 'dsh-toolkit.notify-prefs.v1'
+    const NOTIFY_PREFS_DEFAULTS = { approve: true, done: true, hiddenOnly: true }
+    const notifyPrefWatchers = new Set()
+
+    function readNotifyPrefs() {
+      const raw = readStore(NOTIFY_PREFS_KEY, {})
+      return raw && typeof raw === 'object' ? { ...NOTIFY_PREFS_DEFAULTS, ...raw } : { ...NOTIFY_PREFS_DEFAULTS }
+    }
+
+    function writeNotifyPrefs(next) {
+      writeStore(NOTIFY_PREFS_KEY, next)
+      for (const watcher of [...notifyPrefWatchers]) {
+        try {
+          watcher()
+        } catch {
+          /* one dead watcher must not block the writer */
+        }
+      }
+    }
+
+    function subscribeNotifyPrefs(fn) {
+      notifyPrefWatchers.add(fn)
+      return () => {
+        notifyPrefWatchers.delete(fn)
+      }
+    }
+
+    /** The page's Notification implementation, or null where the browser has none. */
+    function notificationApi() {
+      try {
+        return typeof window !== 'undefined' && typeof window.Notification === 'function' ? window.Notification : null
+      } catch {
+        return null
+      }
+    }
+
+    function notifyPermission() {
+      const api = notificationApi()
+      if (!api) return 'unsupported'
+      return api.permission === 'granted' || api.permission === 'denied' ? api.permission : 'default'
+    }
+
+    function requestNotifyPermission() {
+      const api = notificationApi()
+      if (!api || typeof api.requestPermission !== 'function') return Promise.resolve('unsupported')
+      try {
+        return Promise.resolve(api.requestPermission()).then(
+          (value) => (value === 'granted' ? 'granted' : notifyPermission()),
+          () => notifyPermission(),
+        )
+      } catch {
+        return Promise.resolve(notifyPermission())
+      }
+    }
+
+    /**
+     * Raise one page notification. `actions` is attempted first because
+     * Chromium renders the inline buttons; a browser that refuses the option
+     * still gets the plain notification from the retry.
+     */
+    function raiseNotification(title, options) {
+      const api = notificationApi()
+      if (!api || api.permission !== 'granted') return null
+      try {
+        return new api(title, options)
+      } catch {
+        const plain = { ...options }
+        delete plain.actions
+        try {
+          return new api(title, plain)
+        } catch {
+          return null
+        }
+      }
+    }
+
+    /** Per-tab identity for the presence beat; survives reloads within a tab. */
+    function notifyClientId() {
+      const key = 'dsh-toolkit.notify-client.v1'
+      try {
+        const stored = window.sessionStorage.getItem(key)
+        if (typeof stored === 'string' && stored !== '') return stored
+        const generated =
+          window.crypto && typeof window.crypto.randomUUID === 'function'
+            ? window.crypto.randomUUID()
+            : `p${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+        window.sessionStorage.setItem(key, generated)
+        return generated
+      } catch {
+        return `p${Date.now().toString(36)}`
+      }
+    }
     const PATCH_RUN_ROUTE = '/api/dsh-toolkit/patches/run'
     const SESSION_EXPORT_ROUTE = '/api/dsh-toolkit/session/export'
     const tagWatchers = new Set()
@@ -5093,9 +5625,30 @@ return module.exports;
       'doctor.checked': '已检查 {plugins} 个插件、{rows} 条包记录。',
       'doctor.sawNothing': '检查没有看到任何插件。这很可疑：插件列表现在可能不可用。',
       'doctor.error': '检查本身失败：{message}',
-      'notify.title': 'WSL 通知',
-      'notify.auto': '已启用（自动）：当前主机是 WSL，回复完成或需要确认时会在后台提醒你，即使页面已关闭。',
-      'notify.notWsl': '当前主机不是 WSL，WSL 通知不可用。',
+      'notify.title': '通知',
+      'notify.channelBrowser': '当前通道：浏览器通知（有页面在线，Windows 通知保持静默）',
+      'notify.channelToast': '当前通道：Windows 通知（目前没有页面在线）',
+      'notify.channelNone': '当前没有可用通道：页面没打开，本机也不是 WSL。',
+      'notify.browser': '浏览器通知',
+      'notify.browserHint': '审批通知带「允许一次 / 拒绝」按钮，点按钮就直接应答；点通知正文会切到那个会话。通知只在标签页隐藏时弹出。',
+      'notify.permissionGranted': '通知权限：已授权',
+      'notify.permissionDefault': '通知权限：未授权，点右侧按钮授权',
+      'notify.permissionDenied': '通知权限：已被浏览器拒绝，需到站点设置里恢复',
+      'notify.permissionUnsupported': '通知权限：此浏览器不支持通知',
+      'notify.askPermission': '授权通知',
+      'notify.testBrowser': '浏览器测试通知',
+      'notify.testTitle': 'DSH 通知测试',
+      'notify.testBody': '这是来自 dsh-toolkit 的浏览器通知',
+      'notify.testSent': '已发送；页面在前台时通知可能被折叠，切到后台可见。',
+      'notify.needPermission': '请先授权通知权限。',
+      'notify.prefApprove': '审批提醒',
+      'notify.prefApproveHint': '关掉后页面不再弹审批通知，Windows 通知会在页面静默时接手。',
+      'notify.prefDone': '完成提醒',
+      'notify.prefHiddenOnly': '仅后台时提醒',
+      'notify.prefHiddenOnlyHint': '页面在前台时不打扰；关掉后前台也会弹。',
+      'notify.wslTitle': 'Windows（WSL）通知',
+      'notify.auto': '已启用（自动）：页面没打开时由 Windows 通知提醒。审批按钮只负责打开页面处理（审批只能在页面里应答）。',
+      'notify.notWsl': '当前主机不是 WSL，Windows 通知不可用。',
       'notify.test': '发送测试通知',
       'notify.testing': '发送中…',
       'notify.sent': '已发送，请查看 Windows 通知中心。',
@@ -5115,6 +5668,8 @@ return module.exports;
       'dock.section.jobs': '后台命令',
       'feature.credentials.label': '凭据设置',
       'feature.credentials.hint': '在设置页提供「凭据」页签：列出设置里引用的密钥、查看已存明文、写入、重命名与删除。',
+      'feature.notifications.label': '通知（浏览器 + WSL）',
+      'feature.notifications.hint': '页面在线时用浏览器通知提醒审批与完成（审批通知带「允许一次 / 拒绝」按钮），页面没打开时回落到 Windows（WSL）通知；两种通道互斥，不会同时弹。',
       'cred.nav': '凭据',
       'cred.title': '凭据',
       'cred.desc': '管理设置中 ${credential:名称} 引用的密钥值。点输入框直接编辑，小眼睛查看已存明文，行尾 ✓ 保存、× 删除、铅笔重命名；改动即时生效，标题旁可手动刷新。',
@@ -5245,9 +5800,30 @@ return module.exports;
       'doctor.checked': 'Checked {plugins} plugins and {rows} bundle rows.',
       'doctor.sawNothing': 'The check saw no plugins at all. That is suspicious: the plugin list may be unavailable right now.',
       'doctor.error': 'The check itself failed: {message}',
-      'notify.title': 'WSL notifications',
-      'notify.auto': 'Enabled (automatic): this host runs inside WSL, so a finished turn or a pending approval toasts in the background even when the page is closed.',
-      'notify.notWsl': 'This host is not WSL, so WSL notifications are unavailable.',
+      'notify.title': 'Notifications',
+      'notify.channelBrowser': 'Current channel: browser notifications (a page is online, so the Windows toast stays silent)',
+      'notify.channelToast': 'Current channel: Windows toast (no page is online right now)',
+      'notify.channelNone': 'No channel available: no page is open and this host is not WSL.',
+      'notify.browser': 'Browser notifications',
+      'notify.browserHint': 'Approval notifications carry inline "Allow once / Deny" buttons that answer the request; clicking the body switches to that session. Notifications only appear while the tab is in the background.',
+      'notify.permissionGranted': 'Notification permission: granted',
+      'notify.permissionDefault': 'Notification permission: not granted yet — use the button',
+      'notify.permissionDenied': 'Notification permission: blocked by the browser — restore it in site settings',
+      'notify.permissionUnsupported': 'Notification permission: this browser has no notifications',
+      'notify.askPermission': 'Allow notifications',
+      'notify.testBrowser': 'Browser test notification',
+      'notify.testTitle': 'DSH notification test',
+      'notify.testBody': 'This is a browser notification from dsh-toolkit',
+      'notify.testSent': 'Sent; a foreground tab may fold it away, so switch to the background to see it.',
+      'notify.needPermission': 'Grant notification permission first.',
+      'notify.prefApprove': 'Approval alerts',
+      'notify.prefApproveHint': 'When off, the page stops raising approval notifications and the Windows toast takes over while the page is quiet.',
+      'notify.prefDone': 'Completion alerts',
+      'notify.prefHiddenOnly': 'Only while in the background',
+      'notify.prefHiddenOnlyHint': 'Stay quiet while the page is in front; turn it off to alert in the foreground too.',
+      'notify.wslTitle': 'Windows (WSL) toast',
+      'notify.auto': 'Enabled (automatic): the Windows toast alerts you when no page is open. Its approval button only opens the app — an approval can only be answered on the page.',
+      'notify.notWsl': 'This host is not WSL, so Windows notifications are unavailable.',
       'notify.test': 'Send a test toast',
       'notify.testing': 'Sending…',
       'notify.sent': 'Sent — check the Windows notification center.',
@@ -5267,6 +5843,8 @@ return module.exports;
       'dock.section.jobs': 'Background jobs',
       'feature.credentials.label': 'Credentials',
       'feature.credentials.hint': 'Adds a Credentials tab to Settings: list the secret references your settings use, reveal a stored value, write, rename or remove one.',
+      'feature.notifications.label': 'Notifications (browser + WSL)',
+      'feature.notifications.hint': 'While a page is open, browser notifications carry approvals (with inline Allow once / Deny buttons) and finished turns; with no page open the Windows (WSL) toast takes over. The two channels never fire together.',
       'cred.nav': 'Credentials',
       'cred.title': 'Credentials',
       'cred.desc': 'Manage secret values referenced as ${credential:NAME} in settings. Click the input to edit, the eye to reveal the stored value, the check to save, the cross to remove and the pencil to rename; Refresh re-reads everything.',
@@ -6609,6 +7187,27 @@ return module.exports;
       )
       const jobsT = ctx.locale.bind(JobsMonitor.NS)
       SVC = ctx
+
+      // Browser notifications — mounted up front because the presence beat is
+      // what tells the host whether its Windows toast would be a duplicate.
+      ctx.effect(() => {
+        let dispose = null
+        const sync = () => {
+          if (dispose) {
+            dispose()
+            dispose = null
+          }
+          if (!isFeatureEnabled('notifications')) return
+          dispose = startBrowserNotify(ctx)
+        }
+        sync()
+        const unsubscribe = subscribeFeatureChanges(sync)
+        return () => {
+          unsubscribe()
+          if (dispose) dispose()
+          dispose = null
+        }
+      }, 'dsh-toolkit: browser notifications')
 
       // Settings panel: keep the wheel/trackpad scroll inside the panel's own
       // scroller. Without `overscroll-behavior: contain` the scroll chains past
