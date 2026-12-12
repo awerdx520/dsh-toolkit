@@ -5202,24 +5202,16 @@ return module.exports;
       'bi.modelUnknown': '未知模型',
       'bi.vision': '视觉',
       'bi.field.model': '服务商与模型',
-      'bi.field.context': '上下文占用',
-      'bi.field.tokens': '输入 / 输出 token',
-      'bi.field.cache': '缓存命中率',
       'bi.field.sessionCost': '本会话花费',
       'bi.field.todayCost': '今日花费',
       'bi.field.monthCost': '近 30 天花费',
       'bi.field.totalCost': '累计花费',
-      'bi.field.speed': '输出速度',
-      'bi.field.ttft': '首字延迟',
-      'bi.field.llmTime': '模型耗时',
-      'bi.field.toolTime': '工具耗时',
-      'bi.field.turnsSteps': '轮次 / 步数',
       'bi.field.clock': '当前时间',
       'bi.short.todayCost': 'today ',
       'bi.short.monthCost': '30d ',
       'bi.short.totalCost': 'all ',
       'bi.settings.title': '底部信息栏',
-      'bi.settings.intro': '勾选要显示的字段；「完整」模式下全部显示，简洁模式只显示前 6 项。花费按本机账本与模型挂牌价估算，未定价的模型只记 token 不计价。',
+      'bi.settings.intro': '这里只补 DSH 原生底栏没有的信息（供应商身份、花费、时间）；上下文、token、缓存命中、速度、轮次等原生已有，不再重复。花费按本机账本与模型挂牌价估算，未定价的模型只记 token 不计价。',
       'bi.settings.full': '默认完整模式（可换行）',
       'bi.toggle': '点击切换简洁 / 完整',
       'bi.unpriced': '含未定价 token',
@@ -5362,18 +5354,10 @@ return module.exports;
       'bi.modelUnknown': 'unknown model',
       'bi.vision': 'vision',
       'bi.field.model': 'Provider and model',
-      'bi.field.context': 'Context usage',
-      'bi.field.tokens': 'Input / output tokens',
-      'bi.field.cache': 'Cache hit rate',
       'bi.field.sessionCost': 'Session spend',
       'bi.field.todayCost': 'Today spend',
       'bi.field.monthCost': 'Last 30 days spend',
       'bi.field.totalCost': 'All-time spend',
-      'bi.field.speed': 'Output speed',
-      'bi.field.ttft': 'Time to first token',
-      'bi.field.llmTime': 'Model time',
-      'bi.field.toolTime': 'Tool time',
-      'bi.field.turnsSteps': 'Turns / steps',
       'bi.field.clock': 'Clock',
       'bi.short.todayCost': 'today ',
       'bi.short.monthCost': '30d ',
@@ -6240,11 +6224,13 @@ return module.exports;
     // -----------------------------------------------------------------
     // Bottom info bar — the composer dock row.
     //
-    // Replaces the engine's native stats row (priority 0) with one that also
-    // covers routes the engine has no account data for: every number comes from
-    // the session projections, and the spend figures come from the host-side
-    // usage ledger (/api/dsh-toolkit/usage), so a local gateway route shows its
-    // real model name and its list-price cost instead of "unsupported".
+    // Complements the engine's native dock instead of repeating it: context
+    // usage, token counts, cache hit, speed, TTFT and turns/steps already live
+    // in the native ContextMeter / ActivityPill / UsagePill, so this row only
+    // adds what the engine has no account data for — the provider identity of a
+    // gateway route and its spend. Spend comes from the host-side ledger
+    // (/api/dsh-toolkit/usage), so a local gateway route shows its real model
+    // name and its list-price cost instead of "unsupported".
     // -----------------------------------------------------------------
     const BOTTOM_INFO_DENSITY_KEY = 'dsh-toolkit.bottom-info.density.v1'
     const BOTTOM_INFO_FIELDS_KEY = 'dsh-toolkit.bottom-info.fields.v1'
@@ -6252,39 +6238,23 @@ return module.exports;
 
     const BOTTOM_INFO_FIELDS = [
       { id: 'model', labelKey: 'bi.field.model' },
-      { id: 'context', labelKey: 'bi.field.context' },
-      { id: 'tokens', labelKey: 'bi.field.tokens' },
-      { id: 'cache', labelKey: 'bi.field.cache' },
       { id: 'sessionCost', labelKey: 'bi.field.sessionCost' },
+      { id: 'clock', labelKey: 'bi.field.clock' },
       { id: 'todayCost', labelKey: 'bi.field.todayCost' },
       { id: 'monthCost', labelKey: 'bi.field.monthCost' },
       { id: 'totalCost', labelKey: 'bi.field.totalCost' },
-      { id: 'speed', labelKey: 'bi.field.speed' },
-      { id: 'ttft', labelKey: 'bi.field.ttft' },
-      { id: 'llmTime', labelKey: 'bi.field.llmTime' },
-      { id: 'toolTime', labelKey: 'bi.field.toolTime' },
-      { id: 'turnsSteps', labelKey: 'bi.field.turnsSteps' },
-      { id: 'clock', labelKey: 'bi.field.clock' },
     ]
 
-    // Compact mode keeps the row short: only the first six enabled fields show.
-    const BOTTOM_INFO_COMPACT_LIMIT = 6
+    // Compact mode keeps the row short: only the first few enabled fields show.
+    const BOTTOM_INFO_COMPACT_LIMIT = 3
 
     const BOTTOM_INFO_DEFAULT_FIELDS = Object.freeze({
       model: true,
-      context: true,
-      tokens: true,
-      cache: true,
       sessionCost: true,
+      clock: true,
       todayCost: false,
       monthCost: false,
       totalCost: false,
-      speed: true,
-      ttft: false,
-      llmTime: false,
-      toolTime: false,
-      turnsSteps: false,
-      clock: true,
     })
 
     const bottomInfoWatchers = new Set()
@@ -6351,15 +6321,6 @@ return module.exports;
       return `${symbol}${cost.toFixed(1)}`
     }
 
-    function durationText(ms) {
-      const n = bottomInfoCount(ms)
-      if (n === 0) return ''
-      if (n < 1000) return `${Math.round(n)}ms`
-      if (n < 60000) return `${(n / 1000).toFixed(1)}s`
-      if (n < 3600000) return `${Math.floor(n / 60000)}m${Math.round((n % 60000) / 1000)}s`
-      return `${Math.floor(n / 3600000)}h${Math.round((n % 3600000) / 60000)}m`
-    }
-
     function clockText(now) {
       const d = new Date(now)
       const pad = (n) => String(n).padStart(2, '0')
@@ -6409,39 +6370,6 @@ return module.exports;
       }
     }
 
-    function contextOccupancy(pressure) {
-      if (!pressure) return null
-      const usedTokens = pressure.projectedTokens != null ? pressure.projectedTokens : pressure.pressureTokens
-      const contextWindow = pressure.contextWindow
-      if (usedTokens == null || contextWindow == null || !(contextWindow > 0)) return null
-      const percent = Math.min(100, Math.round((usedTokens / contextWindow) * 100))
-      if (!Number.isFinite(percent)) return null
-      return { percent, usedTokens, contextWindow }
-    }
-
-    function BottomInfoRing({ percent }) {
-      const clamped = Math.max(0, Math.min(100, percent || 0))
-      const color =
-        clamped >= 85
-          ? 'var(--dsw-alias-state-error-primary, #ff4d4f)'
-          : clamped >= 60
-            ? 'var(--dsw-alias-state-warning-primary, #faad14)'
-            : 'var(--dsw-alias-state-success-primary, #52c41a)'
-      return h('span', {
-        style: {
-          display: 'inline-block',
-          width: 11,
-          height: 11,
-          flex: '0 0 auto',
-          borderRadius: '50%',
-          background: `conic-gradient(${color} ${clamped}%, var(--dsw-alias-fill-l2, rgba(128,128,128,.28)) 0)`,
-          WebkitMask:
-            'radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px))',
-          mask: 'radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px))',
-        },
-      })
-    }
-
     // Spend is the one figure the projections cannot supply: ask the host ledger
     // once per turn (debounced) and keep the last answer while the next lands.
     function useSessionUsage(sessionId, revision) {
@@ -6478,8 +6406,6 @@ return module.exports;
     function BottomInfoBar(props) {
       const tr = typeof props.t === 'function' ? props.t : (key) => key
       const stats = props.useProjection ? props.useProjection('sessionStats') : undefined
-      const tokenUsage = props.useProjection ? props.useProjection('tokenUsage') : undefined
-      const pressure = props.useProjection ? props.useProjection('contextPressure') : undefined
       const [density, setDensity] = useState(readBottomDensity)
       const [fields, setFields] = useState(readBottomFields)
       const [now, setNow] = useState(() => Date.now())
@@ -6511,21 +6437,9 @@ return module.exports;
           }
         })()
 
-      const revision = stats ? `${bottomInfoCount(stats.turns)}:${bottomInfoCount(stats.steps)}:${bottomInfoCount(tokenUsage && tokenUsage.outputTokens)}` : ''
+      const revision = stats ? `${bottomInfoCount(stats.turns)}:${bottomInfoCount(stats.steps)}` : ''
       const remote = useSessionUsage(sessionId, revision)
       const models = bottomInfoModel(SVC, sessionId)
-      const occupancy = contextOccupancy(pressure)
-
-      const billedInput = tokenUsage
-        ? bottomInfoCount(tokenUsage.uncachedInputTokens) +
-          bottomInfoCount(tokenUsage.cacheReadTokens) +
-          bottomInfoCount(tokenUsage.cacheWriteTokens)
-        : 0
-      const outputTokens = bottomInfoCount(tokenUsage && tokenUsage.outputTokens)
-      const cacheRead = bottomInfoCount(tokenUsage && tokenUsage.cacheReadTokens)
-      const cachePercent = billedInput > 0 ? Math.round((cacheRead / billedInput) * 100) : null
-      const speed = stats && bottomInfoCount(stats.decodeMs) > 0 ? bottomInfoCount(stats.decodeTokens) / (stats.decodeMs / 1000) : null
-      const ttft = stats && bottomInfoCount(stats.ttftSteps) > 0 ? stats.ttftMs / stats.ttftSteps : null
       const currency = (remote && remote.currency) || 'CNY'
       const sessionCost = remote && remote.session ? remote.session.cost : null
       const unpriced = remote && remote.session ? bottomInfoCount(remote.session.unpricedTokens) : 0
@@ -6550,39 +6464,6 @@ return module.exports;
                   : null,
               )
             : h('span', { style: { color: T.caption } }, tr('bi.modelUnknown')),
-        )
-      }
-      if (show('context') && occupancy) {
-        push(
-          'context',
-          h(
-            'span',
-            { style: { display: 'inline-flex', alignItems: 'center', gap: 5 } },
-            h(BottomInfoRing, { percent: occupancy.percent }),
-            h('span', null, `${occupancy.percent}%`),
-          ),
-        )
-      }
-      if (show('tokens') && (billedInput > 0 || outputTokens > 0)) {
-        push(
-          'tokens',
-          h(
-            'span',
-            null,
-            h('span', { style: { color: T.caption } }, 'tok '),
-            `${compactTokens(billedInput)} / ${compactTokens(outputTokens)}`,
-          ),
-        )
-      }
-      if (show('cache') && cachePercent != null) {
-        push(
-          'cache',
-          h(
-            'span',
-            null,
-            h('span', { style: { color: T.caption } }, 'cache '),
-            `${cachePercent}%`,
-          ),
         )
       }
       if (show('sessionCost') && sessionCost != null) {
@@ -6613,24 +6494,6 @@ return module.exports;
             moneyText(bucket.cost, currency),
           ),
         )
-      }
-      if (show('speed') && speed != null) {
-        push(
-          'speed',
-          h('span', null, `${speed.toFixed(1)} tok/s`),
-        )
-      }
-      if (show('ttft') && ttft != null) {
-        push('ttft', h('span', null, `TTFT ${durationText(ttft)}`))
-      }
-      if (show('llmTime') && stats && bottomInfoCount(stats.llmMs) > 0) {
-        push('llmTime', h('span', null, `LLM ${durationText(stats.llmMs)}`))
-      }
-      if (show('toolTime') && stats && bottomInfoCount(stats.toolMs) > 0) {
-        push('toolTime', h('span', null, `tool ${durationText(stats.toolMs)}`))
-      }
-      if (show('turnsSteps') && stats) {
-        push('turnsSteps', h('span', null, `${bottomInfoCount(stats.turns)} turns · ${bottomInfoCount(stats.steps)} steps`))
       }
       if (show('clock')) {
         push('clock', h('span', { style: { color: T.caption } }, clockText(now)))
